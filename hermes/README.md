@@ -14,7 +14,7 @@ Until it is in the Hermes plugin catalog, install the folder by hand:
 
 ```bash
 git clone https://github.com/sarvamai/knowledge-fabric-memory-integrations
-cp -r knowledge-fabric-memory-integrations/hermes ~/.hermes/plugins/knowledge-fabric
+cp -r knowledge-fabric-memory-integrations/hermes/src ~/.hermes/plugins/knowledge-fabric
 hermes memory setup        # pick knowledge-fabric
 ```
 
@@ -53,6 +53,10 @@ Every turn of yours in a chat that has memory: your message and the agent's repl
 and the platform name. Not tool calls or tool output. Turns KF could not take are kept in
 `$HERMES_HOME/knowledge-fabric/unsent.jsonl` (readable by you only) and sent by a later turn; so are
 turns still unsent when Hermes exits.
+
+## Layout
+
+`src/` is the folder Hermes installs: `src/client` talks to KF, `src/plugin` is the provider and calls it.
 
 ## Development
 

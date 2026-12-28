@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-kfp = sys.modules["hermes_kf"]
+kfp = sys.modules["hermes_kf.plugin"]
 
 
 def provider(home, **kwargs):

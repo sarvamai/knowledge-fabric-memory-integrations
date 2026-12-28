@@ -30,8 +30,8 @@ except ImportError:  # Hermes before spawn_context_thread
         return threading.Thread(target=target, name=name, daemon=daemon, args=args, kwargs=kwargs or {})
 
 
+from ..client import DEFAULT_BASE_URL, KFClient, KFError, Tool
 from . import render
-from .kf import DEFAULT_BASE_URL, KFClient, KFError, Tool
 
 logger = logging.getLogger(__name__)
 
@@ -441,7 +441,3 @@ def _without_collection(schema: dict[str, Any]) -> dict[str, Any]:
     if "required" in schema:
         out["required"] = [r for r in schema["required"] if r != "collection_id"]
     return out
-
-
-def register(ctx: Any) -> None:
-    ctx.register_memory_provider(KnowledgeFabricMemoryProvider())

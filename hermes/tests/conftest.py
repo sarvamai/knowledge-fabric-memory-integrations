@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[1] / "src"
 KEY = "sk_test_key"
 
 
@@ -164,6 +164,6 @@ def kf():
 def home(tmp_path, monkeypatch, kf):
     """A Hermes profile home configured for the fake KF."""
     monkeypatch.setenv("KNOWLEDGE_FABRIC_API_KEY", KEY)
-    mod = sys.modules["hermes_kf"]
+    mod = sys.modules["hermes_kf.plugin"]
     mod.save_settings(tmp_path, {"base_url": kf.url, "user_names": "Asha Rao, Asha", "owner_ids": "telegram:42"})
     return tmp_path

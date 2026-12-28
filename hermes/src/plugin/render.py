@@ -9,7 +9,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from .kf import Recalled
+from ..client import Recalled
 
 RECALLED_OPEN = "<recalled-memories>"
 RECALLED_CLOSE = "</recalled-memories>"
