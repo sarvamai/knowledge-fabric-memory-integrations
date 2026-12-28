@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import sys
 import threading
 import types
@@ -22,28 +21,31 @@ KEY = "sk_test_key"
 
 def _stub_hermes() -> None:
     try:
-        import agent.memory_provider  # noqa: F401
-        import agent.secret_scope  # noqa: F401
+        import hermes_sdk.memory  # noqa: F401
 
         return
     except ImportError:
         pass
-    agent = types.ModuleType("agent")
-    mp = types.ModuleType("agent.memory_provider")
-    ss = types.ModuleType("agent.secret_scope")
+    sdk = types.ModuleType("hermes_sdk")
+    memory = types.ModuleType("hermes_sdk.memory")
 
-    class MemoryProvider:  # the parts of Hermes' base class the plugin relies on
+    class Plugin:  # the parts of the SDK the entry file uses
+        def setup(self, fn):
+            return fn
+
+        def memory(self, factory):
+            self.memory_factory = factory
+
+    class MemoryProvider:
         def system_prompt_block(self) -> str:
             return ""
 
     def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
         return threading.Thread(target=target, name=name, daemon=daemon, args=args, kwargs=kwargs or {})
 
-    mp.MemoryProvider = MemoryProvider
-    mp.spawn_context_thread = spawn_context_thread
-    ss.get_secret = lambda name, default="": os.environ.get(name, default)
-    agent.memory_provider, agent.secret_scope = mp, ss
-    sys.modules.update({"agent": agent, "agent.memory_provider": mp, "agent.secret_scope": ss})
+    sdk.Plugin, sdk.SetupContext, sdk.memory = Plugin, object, memory
+    memory.MemoryProvider, memory.spawn_context_thread = MemoryProvider, spawn_context_thread
+    sys.modules.update({"hermes_sdk": sdk, "hermes_sdk.memory": memory})
 
 
 _stub_hermes()
@@ -163,7 +165,7 @@ def kf():
 @pytest.fixture
 def home(tmp_path, monkeypatch, kf):
     """A Hermes profile home configured for the fake KF."""
-    monkeypatch.setenv("KNOWLEDGE_FABRIC_API_KEY", KEY)
+    monkeypatch.setenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY", KEY)
     mod = sys.modules["hermes_kf.plugin"]
     mod.save_settings(tmp_path, {"base_url": kf.url, "user_names": "Asha Rao, Asha", "owner_ids": "telegram:42"})
     return tmp_path

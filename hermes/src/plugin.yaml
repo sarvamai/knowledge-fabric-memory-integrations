@@ -1,6 +1,12 @@
-name: knowledge-fabric
+name: sarvam-knowledge-fabric
 version: 0.1.0
-description: "Knowledge Fabric memory: remembers the user across sessions. Recalls before each turn, sends each turn to Knowledge Fabric for extraction, and adds memory tools."
-requires_hermes: ">=0.22.0"
+description: "Sarvam Knowledge Fabric memory: remembers the user across sessions. Recalls before each turn, sends each turn to Knowledge Fabric for extraction, and adds memory tools."
+requires_hermes: ">=1.0.6"
 requires_env:
-  - KNOWLEDGE_FABRIC_API_KEY
+  - SARVAM_KNOWLEDGE_FABRIC_API_KEY
+provides_tools:
+  - memory_delete
+  - memory_find
+  - memory_modify
+  - memory_read
+  - memory_write

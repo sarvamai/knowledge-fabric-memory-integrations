@@ -19,24 +19,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent.memory_provider import MemoryProvider
-from agent.secret_scope import get_secret
-
-try:
-    from agent.memory_provider import spawn_context_thread
-except ImportError:  # Hermes before spawn_context_thread
-
-    def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):  # type: ignore[no-redef]
-        return threading.Thread(target=target, name=name, daemon=daemon, args=args, kwargs=kwargs or {})
-
+from hermes_sdk.memory import MemoryProvider, spawn_context_thread
 
 from ..client import DEFAULT_BASE_URL, KFClient, KFError, Tool
 from . import render
 
 logger = logging.getLogger(__name__)
 
-NAME = "knowledge-fabric"
-API_KEY_ENV = "KNOWLEDGE_FABRIC_API_KEY"
+NAME = "sarvam-knowledge-fabric"
+API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY"
 # Surfaces only the person at the machine can use: no owner check.
 LOCAL_PLATFORMS = frozenset({"cli", "gui", "tui", "acp", "desktop"})
 TOOLS = ("memory_find", "memory_read", *render.WRITE_TOOLS)
@@ -183,7 +174,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
     def post_setup(self, hermes_home: str, config: dict[str, Any]) -> None:
         settings = load_settings(hermes_home)
         try:
-            client = KFClient(settings.base_url, _api_key())
+            client = KFClient(settings.base_url, _api_key(hermes_home))
             cid = ensure_collection(client, hermes_home, settings)
             client.context(cid)  # a mistyped id fails here, not in the first chat
             print(f"Knowledge Fabric memory collection: {cid}")
@@ -193,7 +184,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._home = Path(kwargs["hermes_home"])
         self._settings = load_settings(self._home)
-        self._client = KFClient(self._settings.base_url, _api_key())
+        self._client = KFClient(self._settings.base_url, _api_key(self._home))
         self._session_id = session_id
         self._platform = str(kwargs.get("platform") or "")
         self._writes = (kwargs.get("agent_context") or "primary") == "primary"
@@ -201,7 +192,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         try:
             self._cid = ensure_collection(self._client, self._home, self._settings, timeout=_CONTEXT_TIMEOUT)
         except KFError as e:
-            logger.warning("knowledge-fabric: no memory collection (%s); memory is off", e.code or e.status)
+            logger.warning("sarvam-knowledge-fabric: no memory collection (%s); memory is off", e.code or e.status)
             return
         if self._is_group(kwargs.get("chat_type"), kwargs.get("chat_id"), kwargs.get("user_id")):
             return
@@ -211,12 +202,12 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         try:
             self._context = self._client.context(self._cid, timeout=_CONTEXT_TIMEOUT)
         except KFError as e:
-            logger.warning("knowledge-fabric: context unavailable (%s)", e.code or e.status)
+            logger.warning("sarvam-knowledge-fabric: context unavailable (%s)", e.code or e.status)
         if self._settings.memory_tools:
             allowed = TOOLS if self._writes else TOOLS[:2]
             self._tools = [t for t in bundled_tools() if t.name in allowed]
         if self._writes:
-            self._sender = spawn_context_thread(self._send_loop, name="knowledge-fabric-sync")
+            self._sender = spawn_context_thread(self._send_loop, name="sarvam-knowledge-fabric-sync")
             self._sender.start()
 
     def system_prompt_block(self) -> str:
@@ -246,7 +237,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 timeout=self._settings.recall_timeout_seconds,
             )
         except KFError as e:
-            logger.info("knowledge-fabric: recall skipped (%s)", e.code or e.status)
+            logger.info("sarvam-knowledge-fabric: recall skipped (%s)", e.code or e.status)
             memories = []
         block = render.recalled(memories, known=self._context)
         with self._lock:
@@ -349,7 +340,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             if e.retryable:
                 self._spool([(session_id, batch)])
             else:
-                logger.warning("knowledge-fabric: turn not stored (%s %s)", e.status, e.code)
+                logger.warning("sarvam-knowledge-fabric: turn not stored (%s %s)", e.status, e.code)
             return False
 
     def _spool_path(self) -> Path:
@@ -388,7 +379,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 entry = json.loads(line)
                 session_id, messages = entry["session_id"], entry["messages"]
             except (ValueError, KeyError, TypeError):
-                logger.warning("knowledge-fabric: dropped an unreadable kept turn")
+                logger.warning("sarvam-knowledge-fabric: dropped an unreadable kept turn")
                 done += 1
                 continue
             try:
@@ -396,7 +387,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             except KFError as e:
                 if e.retryable:
                     break
-                logger.warning("knowledge-fabric: dropped a kept turn (%s %s)", e.status, e.code)
+                logger.warning("sarvam-knowledge-fabric: dropped a kept turn (%s %s)", e.status, e.code)
             done += 1
         with self._spool_lock:
             self._write_spool(self._spool_lines()[done:])
@@ -426,8 +417,19 @@ def bundled_tools() -> list[Tool]:
     return [Tool(name=t["name"], description=t["description"], parameters=t["parameters"]) for t in raw]
 
 
-def _api_key() -> str:
-    return (get_secret(API_KEY_ENV, "") or "").strip()
+# Each profile's services, by its home: one process can serve several profiles.
+_services: dict[str, Any] = {}
+
+
+def bind_services(services: Any) -> None:
+    _services[str(services.profile_home)] = services
+
+
+def _api_key(hermes_home: str | Path | None = None) -> str:
+    """The profile's key from Hermes' secrets; the environment before Hermes has set the plugin up."""
+    services = _services.get(str(hermes_home)) if hermes_home else next(iter(_services.values()), None)
+    value = services.secrets.get(API_KEY_ENV) if services else os.environ.get(API_KEY_ENV)
+    return (value or "").strip()
 
 
 def _list(value: Any) -> tuple[str, ...]:

@@ -1,13 +1,18 @@
-"""Knowledge Fabric memory provider for Hermes Agent: the folder Hermes installs.
+"""Sarvam Knowledge Fabric memory for Hermes Agent: the folder Hermes installs.
 
 ``client`` talks to Knowledge Fabric; ``plugin`` is the provider and calls it.
 """
 
-from typing import Any
+from hermes_sdk import Plugin, SetupContext
 
-from .plugin import KnowledgeFabricMemoryProvider
+from .plugin import KnowledgeFabricMemoryProvider, bind_services
+
+plugin = Plugin()
 
 
-# Hermes finds a memory provider by this call in the folder's __init__.py.
-def register(ctx: Any) -> None:
-    ctx.register_memory_provider(KnowledgeFabricMemoryProvider())
+@plugin.setup
+def setup(ctx: SetupContext) -> None:
+    bind_services(ctx.services)
+
+
+plugin.memory(KnowledgeFabricMemoryProvider)

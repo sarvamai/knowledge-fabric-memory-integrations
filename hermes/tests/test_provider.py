@@ -5,6 +5,7 @@ import stat
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -35,7 +36,7 @@ def test_collection_is_created_once_and_setup_never_blanks_it(home, kf):
 
 def test_two_installs_on_one_org_key_never_share_a_collection(tmp_path, kf, monkeypatch):
     # An API key names an org, not a person: same key, same profile name, two people.
-    monkeypatch.setenv("KNOWLEDGE_FABRIC_API_KEY", "sk_test_key")
+    monkeypatch.setenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY", "sk_test_key")
     ids = []
     for person in ("asha", "ravi"):
         person_home = tmp_path / person / ".hermes"
@@ -191,3 +192,16 @@ def test_subagents_get_read_tools_only(home, kf):
     p = provider(home, agent_context="subagent")
     assert {s["name"] for s in p.get_tool_schemas()} == {"memory_find", "memory_read"}
     assert "error" in json.loads(p.handle_tool_call("memory_write", {"text": "x"}))
+
+
+def test_the_key_comes_from_the_profiles_own_hermes_secrets(tmp_path, kf, monkeypatch):
+    # One process can serve several profiles: each reads its own key.
+    monkeypatch.delenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY", raising=False)
+    for name, key in (("a", "sk_test_key"), ("b", "sk_wrong")):
+        home = tmp_path / name
+        secrets = types.SimpleNamespace(get=lambda _name, key=key: key)
+        kfp.bind_services(types.SimpleNamespace(profile_home=home, secrets=secrets))
+        kfp.save_settings(home, {"base_url": kf.url})
+    assert provider(tmp_path / "a")._cid
+    assert provider(tmp_path / "b")._cid == ""  # the fake KF refuses the other profile's key
+    kfp._services.clear()
