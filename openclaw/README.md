@@ -1,6 +1,6 @@
-# Knowledge Fabric memory for OpenClaw
+# Sarvam Knowledge Fabric memory for OpenClaw
 
-An OpenClaw memory plugin (`kind: "memory"`, id `knowledge-fabric`). One OpenClaw install is one
+An OpenClaw memory plugin (`kind: "memory"`, id `sarvam-knowledge-fabric`). One OpenClaw install is one
 person's memory, kept in one KF memory collection of its own.
 
 - **Before each turn** (`before_prompt_build`) it adds the memory rules and KF's context block to the
@@ -24,9 +24,9 @@ The plugin reads and adds to the conversation, so it declares `conversationAcces
 ```json
 {
   "plugins": {
-    "slots": { "memory": "knowledge-fabric" },
+    "slots": { "memory": "sarvam-knowledge-fabric" },
     "entries": {
-      "knowledge-fabric": {
+      "sarvam-knowledge-fabric": {
         "enabled": true,
         "config": { "apiKey": "sk_...", "userNames": ["Asha Rao", "Asha"] }
       }
@@ -35,13 +35,13 @@ The plugin reads and adds to the conversation, so it declares `conversationAcces
 }
 ```
 
-The key can instead come from `KNOWLEDGE_FABRIC_API_KEY` in the Gateway's environment.
+The key can instead come from `SARVAM_KNOWLEDGE_FABRIC_API_KEY` in the Gateway's environment.
 
 ## Config
 
 | Key | Default | |
 |---|---|---|
-| `apiKey` | `KNOWLEDGE_FABRIC_API_KEY` | KF API key |
+| `apiKey` | `SARVAM_KNOWLEDGE_FABRIC_API_KEY` | KF API key |
 | `baseUrl` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL |
 | `collectionId` | created on first use | paste an existing id to reuse a memory, e.g. from another machine |
 | `userNames` | | names you go by, full name first (set when the collection is created) |
@@ -49,7 +49,7 @@ The key can instead come from `KNOWLEDGE_FABRIC_API_KEY` in the Gateway's enviro
 | `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn |
 
 A collection is reused only by its id: an API key belongs to an org, so two people on one key each
-get their own. The created id is kept in `<state dir>/knowledge-fabric/collection.json`.
+get their own. The created id is kept in `<state dir>/sarvam-knowledge-fabric/collection.json`.
 
 ## Who gets memory
 
@@ -61,7 +61,7 @@ is shown. Cron and heartbeat runs read memory but store nothing.
 ## What is sent to KF
 
 For each of your turns: your message and the agent's final reply, with the session id. Not tool calls
-or tool output. Turns KF could not take are kept in `<state dir>/knowledge-fabric/unsent.jsonl`
+or tool output. Turns KF could not take are kept in `<state dir>/sarvam-knowledge-fabric/unsent.jsonl`
 (readable by you only) and sent with a later turn.
 
 ## Layout

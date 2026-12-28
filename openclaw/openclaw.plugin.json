@@ -1,7 +1,7 @@
 {
-  "id": "knowledge-fabric",
-  "name": "Knowledge Fabric Memory",
-  "description": "Knowledge Fabric memory: recall before each turn, each turn sent for extraction, and memory tools.",
+  "id": "sarvam-knowledge-fabric",
+  "name": "Sarvam Knowledge Fabric Memory",
+  "description": "Sarvam Knowledge Fabric memory: recall before each turn, each turn sent for extraction, and memory tools.",
   "categories": [
     "memory"
   ],
@@ -37,7 +37,7 @@
       "label": "Knowledge Fabric API key",
       "sensitive": true,
       "placeholder": "sk_...",
-      "help": "Or set KNOWLEDGE_FABRIC_API_KEY in the Gateway's environment"
+      "help": "Or set SARVAM_KNOWLEDGE_FABRIC_API_KEY in the Gateway's environment"
     },
     "collectionId": {
       "label": "Memory collection id",

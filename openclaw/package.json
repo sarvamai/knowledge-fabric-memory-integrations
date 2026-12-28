@@ -1,7 +1,7 @@
 {
-  "name": "@sarvam/openclaw-knowledge-fabric",
+  "name": "@sarvam/sarvam-knowledge-fabric",
   "version": "0.1.0",
-  "description": "Knowledge Fabric memory for OpenClaw: recall before each turn, each turn sent for extraction, and memory tools.",
+  "description": "Sarvam Knowledge Fabric memory for OpenClaw: recall before each turn, each turn sent for extraction, and memory tools.",
   "license": "MIT",
   "type": "module",
   "files": [

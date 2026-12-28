@@ -14,8 +14,8 @@ import { textResult } from "openclaw/plugin-sdk/tool-results";
 import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "../client/kf.js";
 import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./render.js";
 
-export const ID = "knowledge-fabric";
-const API_KEY_ENV = "KNOWLEDGE_FABRIC_API_KEY";
+export const ID = "sarvam-knowledge-fabric";
+const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
 const CONTEXT_TIMEOUT_MS = 3_000;
 const TOOL_TIMEOUT_MS = 30_000;
 const QUERY_MAX_CHARS = 2_000;
@@ -293,7 +293,7 @@ function describe(err: unknown): string {
 
 export default definePluginEntry({
   id: ID,
-  name: "Knowledge Fabric Memory",
-  description: "Knowledge Fabric memory: recall before each turn, each turn sent for extraction, and memory tools.",
+  name: "Sarvam Knowledge Fabric Memory",
+  description: "Sarvam Knowledge Fabric memory: recall before each turn, each turn sent for extraction, and memory tools.",
   register,
 });

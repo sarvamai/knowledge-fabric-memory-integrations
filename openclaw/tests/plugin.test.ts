@@ -113,7 +113,7 @@ test("the collection is created once and kept across restarts", async () => {
   await first.hooks.before_prompt_build({ prompt: "hello there", messages: [] }, OWNER);
   await first.hooks.before_prompt_build({ prompt: "hello again", messages: [] }, OWNER);
   expect(kf.collections).toHaveLength(1);
-  expect(JSON.parse(readFileSync(join(first.stateDir, "knowledge-fabric", "collection.json"), "utf8"))).toEqual({ collectionId: "c1" });
+  expect(JSON.parse(readFileSync(join(first.stateDir, "sarvam-knowledge-fabric", "collection.json"), "utf8"))).toEqual({ collectionId: "c1" });
 });
 
 test("a configured collection id is used and none is created", async () => {
@@ -148,7 +148,7 @@ test("a turn KF could not take is kept privately and sent with the next one", as
   kf.failMessages = [503];
   const { hooks, stateDir } = load(kf);
   await hooks.agent_end(TURN, OWNER);
-  const spool = join(stateDir, "knowledge-fabric", "unsent.jsonl");
+  const spool = join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl");
   expect(readFileSync(spool, "utf8").trim().split("\n")).toHaveLength(1);
   expect(statSync(spool).mode & 0o777).toBe(0o600);
   await hooks.agent_end({ success: true, messages: [{ role: "user", content: "second", timestamp: 9 }] }, OWNER);
@@ -160,7 +160,7 @@ test("a refused turn is not kept", async () => {
   kf.failMessages = [402];
   const { hooks, stateDir } = load(kf);
   await hooks.agent_end(TURN, OWNER);
-  expect(() => readFileSync(join(stateDir, "knowledge-fabric", "unsent.jsonl"))).toThrow();
+  expect(() => readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"))).toThrow();
 });
 
 test("tools hide collection_id and always use the owner's collection", async () => {
