@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ API_KEY_ENV = "KNOWLEDGE_FABRIC_API_KEY"
 LOCAL_PLATFORMS = frozenset({"cli", "gui", "tui", "acp", "desktop"})
 TOOLS = ("memory_find", "memory_read", *render.WRITE_TOOLS)
 _CONTEXT_TIMEOUT = 3.0
+_SHUTDOWN_WAIT = 5.0
 _TOOL_TIMEOUT = 30.0
 _QUERY_MAX_CHARS = 2000
 _SPOOL_MAX = 1000
@@ -99,26 +101,26 @@ def save_settings(hermes_home: str | Path, values: dict[str, Any]) -> None:
 
 
 def collection_name(hermes_home: str | Path) -> str:
-    """``hermes-<profile>``: ``~/.hermes`` is ``default``, ``.../profiles/work`` is ``work``."""
+    """``hermes-<profile>-<random>``. Unique per install: an API key names an org,
+    not a person, so two people's installs must never meet on one name."""
     home = Path(hermes_home)
     profile = home.name if home.parent.name == "profiles" else "default"
-    return f"hermes-{profile}"
+    return f"hermes-{profile}-{secrets.token_hex(4)}"
 
 
-def ensure_collection(client: KFClient, hermes_home: str | Path, settings: Settings) -> str:
-    """The profile's collection id: the saved one, else a new collection (or
-    the existing one of the same name, after a reinstall), saved for next time."""
+def ensure_collection(
+    client: KFClient, hermes_home: str | Path, settings: Settings, *, timeout: float | None = None
+) -> str:
+    """The profile's collection id: the configured one, else a new collection,
+    saved for next time. An existing collection is reused only by its id."""
     if settings.collection_id:
         return settings.collection_id
-    name = collection_name(hermes_home)
-    try:
-        cid = client.create_collection(name, user_names=list(settings.user_names), time_zone=settings.time_zone)
-    except KFError as e:
-        if e.code != "name_taken":
-            raise
-        cid = client.find_collection(name)
-        if not cid:
-            raise
+    cid = client.create_collection(
+        collection_name(hermes_home),
+        user_names=list(settings.user_names),
+        time_zone=settings.time_zone,
+        timeout=timeout,
+    )
     save_settings(hermes_home, {"collection_id": cid})
     return cid
 
@@ -142,6 +144,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         self._spool_lock = threading.Lock()
         self._outbox: queue.Queue[tuple[str, list[dict[str, Any]]] | None] = queue.Queue()
         self._sender: threading.Thread | None = None
+        self._inflight: tuple[str, list[dict[str, Any]]] | None = None
 
     @property
     def name(self) -> str:
@@ -175,20 +178,29 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 "(e.g. telegram:123456). Memory stays off for anyone else and in group chats.",
                 "default": "",
             },
+            {
+                "key": "collection_id",
+                "description": "Existing memory collection id to reuse (e.g. from another machine); "
+                "empty creates a new memory",
+                "default": "",
+            },
             {"key": "base_url", "description": "Knowledge Fabric URL", "default": DEFAULT_BASE_URL},
         ]
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:
-        save_settings(hermes_home, values)
+        # A blank collection id means "keep mine", never "forget it".
+        save_settings(hermes_home, {k: v for k, v in values.items() if k != "collection_id" or str(v or "").strip()})
 
     def post_setup(self, hermes_home: str, config: dict[str, Any]) -> None:
         """Create the profile's collection now, so the first chat has memory."""
         settings = load_settings(hermes_home)
         try:
-            cid = ensure_collection(KFClient(settings.base_url, _api_key()), hermes_home, settings)
+            client = KFClient(settings.base_url, _api_key())
+            cid = ensure_collection(client, hermes_home, settings)
+            client.context(cid)  # a mistyped id fails here, not in the first chat
             print(f"Knowledge Fabric memory collection: {cid}")
         except KFError as e:
-            print(f"Could not create the Knowledge Fabric memory collection: {e}")
+            print(f"Could not set up the Knowledge Fabric memory collection: {e}")
 
     # ----- lifecycle ----------------------------------------------------------
 
@@ -201,24 +213,30 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         self._writes = (kwargs.get("agent_context") or "primary") == "primary"
         self._author = kwargs.get("user_id")
         try:
-            self._cid = ensure_collection(self._client, self._home, self._settings)
+            self._cid = ensure_collection(self._client, self._home, self._settings, timeout=_CONTEXT_TIMEOUT)
         except KFError as e:
             logger.warning("knowledge-fabric: no memory collection (%s); memory is off", e.code or e.status)
             return
-        if self._is_group(kwargs.get("chat_id"), kwargs.get("user_id")) or not self._is_owner(self._author):
+        if self._is_group(kwargs.get("chat_type"), kwargs.get("chat_id"), kwargs.get("user_id")):
+            return
+        if not self._is_owner(self._author):
             return
         self._enabled = True
+        kf_up = True
         try:
             self._context = self._client.context(self._cid, timeout=_CONTEXT_TIMEOUT)
         except KFError as e:
+            kf_up = not e.retryable
             logger.warning("knowledge-fabric: context unavailable (%s)", e.code or e.status)
         if self._settings.memory_tools:
-            # KF's live tool text wins over the snapshot shipped with the plugin.
-            try:
-                tools = self._client.list_tools(timeout=_CONTEXT_TIMEOUT)
-            except KFError as e:
-                logger.info("knowledge-fabric: using the bundled tool list (%s)", e.code or e.status)
-                tools = snapshot_tools()
+            # KF's live tool text wins over the snapshot shipped with the plugin;
+            # when KF just failed to answer, don't wait on it a second time.
+            tools = snapshot_tools()
+            if kf_up:
+                try:
+                    tools = self._client.list_tools(timeout=_CONTEXT_TIMEOUT)
+                except KFError as e:
+                    logger.info("knowledge-fabric: using the bundled tool list (%s)", e.code or e.status)
             allowed = TOOLS if self._writes else TOOLS[:2]
             self._tools = [t for t in tools if t.name in allowed]
         if self._writes:
@@ -314,9 +332,22 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             return json.dumps({"result": text})
 
     def shutdown(self) -> None:
-        if self._sender and self._sender.is_alive():
-            self._outbox.put(None)
-            self._sender.join(timeout=5.0)
+        """Give the sender a moment, then keep on disk whatever it has not sent."""
+        if not self._sender:
+            return
+        self._outbox.put(None)
+        self._sender.join(timeout=_SHUTDOWN_WAIT)
+        # The turn being sent may still land; kept too, KF stores it once.
+        unsent = [self._inflight] if self._sender.is_alive() and self._inflight else []
+        while True:
+            try:
+                item = self._outbox.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                unsent.append(item)
+        if unsent:
+            self._spool(unsent)
 
     # ----- delivery -----------------------------------------------------------
 
@@ -337,7 +368,10 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             item = self._outbox.get()
             if item is None:
                 return
-            if self._deliver(*item):
+            self._inflight = item
+            delivered = self._deliver(*item)
+            self._inflight = None
+            if delivered:
                 self._flush_spool()
 
     def _deliver(self, session_id: str, batch: list[dict[str, Any]]) -> bool:
@@ -347,7 +381,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             return True
         except KFError as e:
             if e.retryable:
-                self._spool([(session_id, batch)], append=True)
+                self._spool([(session_id, batch)])
             else:
                 logger.warning("knowledge-fabric: turn not stored (%s %s)", e.status, e.code)
             return False
@@ -355,13 +389,11 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
     def _spool_path(self) -> Path:
         return Path(self._home) / NAME / "unsent.jsonl"
 
-    def _spool(self, entries: list[tuple[str, list[dict[str, Any]]]], *, append: bool) -> None:
-        path = self._spool_path()
+    def _spool(self, entries: list[tuple[str, list[dict[str, Any]]]]) -> None:
+        """Add turns to the file of unsent ones, keeping the newest ``_SPOOL_MAX``."""
         with self._spool_lock:
-            lines = self._spool_lines() if append else []
-            lines += [json.dumps({"session_id": s, "messages": m}) for s, m in entries]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("".join(line + "\n" for line in lines[-_SPOOL_MAX:]))
+            lines = self._spool_lines() + [json.dumps({"session_id": s, "messages": m}) for s, m in entries]
+            self._write_spool(lines[-_SPOOL_MAX:])
 
     def _spool_lines(self) -> list[str]:
         try:
@@ -369,25 +401,40 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         except OSError:
             return []
 
+    def _write_spool(self, lines: list[str]) -> None:
+        # Conversation text: readable by the user only.
+        path = self._spool_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("".join(line + "\n" for line in lines))
+        os.replace(tmp, path)
+
     def _flush_spool(self) -> None:
         """Resend turns kept while KF was unreachable, oldest first; stop at the first failure."""
         with self._spool_lock:
             lines = self._spool_lines()
         if not lines:
             return
-        sent = 0
+        done = 0
         for line in lines:
-            entry = json.loads(line)
             try:
-                self._client.send_messages(self._cid, entry["session_id"], entry["messages"])
+                entry = json.loads(line)
+                session_id, messages = entry["session_id"], entry["messages"]
+            except (ValueError, KeyError, TypeError):
+                logger.warning("knowledge-fabric: dropped an unreadable kept turn")
+                done += 1
+                continue
+            try:
+                self._client.send_messages(self._cid, session_id, messages)
             except KFError as e:
                 if e.retryable:
                     break
                 logger.warning("knowledge-fabric: dropped a kept turn (%s %s)", e.status, e.code)
-            sent += 1
+            done += 1
         with self._spool_lock:
-            rest = self._spool_lines()[sent:]
-            self._spool_path().write_text("".join(line + "\n" for line in rest))
+            self._write_spool(self._spool_lines()[done:])
 
     # ----- who gets memory ----------------------------------------------------
 
@@ -399,10 +446,14 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         author = str(author_id)
         return author in self._settings.owner_ids or f"{self._platform}:{author}" in self._settings.owner_ids
 
-    def _is_group(self, chat_id: Any, user_id: Any) -> bool:
-        """A chat whose id isn't the person's own is a group (Telegram, WhatsApp).
-        Platforms whose direct chats have their own id read as groups: memory off."""
-        if self._platform in LOCAL_PLATFORMS or chat_id is None or user_id is None:
+    def _is_group(self, chat_type: Any, chat_id: Any, user_id: Any) -> bool:
+        """Anything but a direct chat. Without Hermes' ``chat_type``, a chat whose
+        id isn't the person's own counts as a group."""
+        if self._platform in LOCAL_PLATFORMS:
+            return False
+        if chat_type:
+            return str(chat_type) != "dm"
+        if chat_id is None or user_id is None:
             return False
         return str(chat_id) != str(user_id)
 

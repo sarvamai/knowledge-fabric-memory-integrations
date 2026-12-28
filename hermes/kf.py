@@ -15,7 +15,6 @@ from typing import Any
 
 DEFAULT_BASE_URL = "https://api.sarvam.ai/knowledge-fabric"
 MCP_PROTOCOL_VERSION = "2025-06-18"
-_LIST_PAGE = 100
 
 
 class KFError(Exception):
@@ -55,7 +54,9 @@ class KFClient:
 
     # ----- collections ----------------------------------------------------
 
-    def create_collection(self, name: str, *, user_names: list[str] | None = None, time_zone: str = "") -> str:
+    def create_collection(
+        self, name: str, *, user_names: list[str] | None = None, time_zone: str = "", timeout: float | None = None
+    ) -> str:
         """Create a memory collection and return its id. ``KFError`` with
         ``name_taken`` when the org already has a live one of that name."""
         settings: dict[str, Any] = {"summary_enabled": True}
@@ -64,20 +65,7 @@ class KFClient:
         if time_zone:
             settings["time_zone"] = time_zone
         body = {"type": "memory", "name": name, "memory_settings": settings}
-        return str(self._rest("POST", "/api/v1/collections", body)["id"])
-
-    def find_collection(self, name: str) -> str:
-        """The id of the memory collection called ``name``, or "". KF has no
-        filter by name yet, so this pages through the org's collections."""
-        offset = 0
-        while True:
-            page = self._rest("GET", f"/api/v1/collections?limit={_LIST_PAGE}&offset={offset}")
-            for c in page.get("collections") or []:
-                if c.get("name") == name and c.get("type") == "memory":
-                    return str(c["id"])
-            if not page.get("has_more"):
-                return ""
-            offset += _LIST_PAGE
+        return str(self._rest("POST", "/api/v1/collections", body, timeout=timeout)["id"])
 
     # ----- memory ---------------------------------------------------------
 

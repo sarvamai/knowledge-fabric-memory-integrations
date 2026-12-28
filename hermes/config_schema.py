@@ -30,6 +30,12 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Messaging platforms only. Memory stays off for anyone else and in group chats.",
         ),
         ProviderField(
+            key="collection_id",
+            label="Memory collection id",
+            kind=KIND_TEXT,
+            description="Set by setup. Paste an existing id to reuse a memory, e.g. from another machine.",
+        ),
+        ProviderField(
             key="base_url",
             label="Knowledge Fabric URL",
             kind=KIND_TEXT,

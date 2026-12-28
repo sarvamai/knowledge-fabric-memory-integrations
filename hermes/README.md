@@ -1,7 +1,7 @@
 # Knowledge Fabric memory for Hermes Agent
 
 A Hermes memory provider (`memory.provider: knowledge-fabric`). One Hermes profile is one person's
-memory, kept in one KF memory collection (`hermes-<profile>`).
+memory, kept in one KF memory collection of its own (`hermes-<profile>-<random>`).
 
 - **Before each turn** it recalls memories for your message and adds them as a `<recalled-memories>` block.
 - **After each turn** it sends your message and the agent's reply to KF, which extracts memories in the background.
@@ -22,6 +22,10 @@ Setup asks for your KF API key (saved to `$HERMES_HOME/.env` as `KNOWLEDGE_FABRI
 you go by, and, if you talk to Hermes on a messaging platform, your ids there. It then creates your
 memory collection.
 
+To use the same memory on another machine or after a reinstall, give setup the `collection_id` from the
+first machine's config. A collection is only ever reused by its id: an API key belongs to an org, so two
+people on one key each get their own.
+
 ## Config
 
 `$HERMES_HOME/knowledge-fabric/config.json`:
@@ -29,7 +33,7 @@ memory collection.
 | Key | Default | |
 |---|---|---|
 | `base_url` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL |
-| `collection_id` | set by setup | your memory collection |
+| `collection_id` | set by setup | your memory collection; paste an existing id to reuse one |
 | `user_names` | | names you go by, full name first (set when the collection is created) |
 | `owner_ids` | | messaging platforms: your ids as `platform:id`, e.g. `telegram:123456` |
 | `recall_limit` | `5` | memories recalled per turn |
@@ -39,7 +43,7 @@ memory collection.
 ## Who gets memory
 
 - On the CLI, TUI, desktop and ACP: always.
-- On messaging platforms: only you (`owner_ids`), and only in a direct chat. Anyone else, and every group
+- On messaging platforms: only you (`owner_ids`), and only in a direct chat (Hermes' `chat_type` is `dm`). Anyone else, and every group
   chat, gets Hermes without memory: nothing of theirs is stored and none of yours is shown.
 - Subagents and cron runs read memory but store nothing and get no write tools.
 
@@ -47,7 +51,8 @@ memory collection.
 
 Every turn of yours in a chat that has memory: your message and the agent's reply, with the session id
 and the platform name. Not tool calls or tool output. Turns KF could not take are kept in
-`$HERMES_HOME/knowledge-fabric/unsent.jsonl` and sent by a later turn.
+`$HERMES_HOME/knowledge-fabric/unsent.jsonl` (readable by you only) and sent by a later turn; so are
+turns still unsent when Hermes exits.
 
 ## Development
 

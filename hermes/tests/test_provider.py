@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import stat
 import sys
+import threading
 import time
 
 import pytest
@@ -32,10 +34,23 @@ def test_creates_the_collection_once_and_reuses_it(home, kf):
     assert len(kf.collections) == 1
 
 
-def test_reinstall_adopts_the_collection_of_the_same_name(home, kf):
-    provider(home)
-    kfp.save_settings(home, {"collection_id": ""})  # config lost, collection kept in KF
-    assert provider(home)._cid == "c1"
+def test_two_installs_on_one_org_key_never_share_a_collection(tmp_path, kf, monkeypatch):
+    # An API key names an org, not a person: same key, same profile name, two people.
+    monkeypatch.setenv("KNOWLEDGE_FABRIC_API_KEY", "sk_test_key")
+    ids = []
+    for person in ("asha", "ravi"):
+        person_home = tmp_path / person / ".hermes"
+        person_home.mkdir(parents=True)
+        kfp.save_settings(person_home, {"base_url": kf.url, "user_names": person})
+        ids.append(provider(person_home)._cid)
+    assert ids[0] != ids[1]
+    assert [c["memory_settings"]["user_names"] for c in kf.collections.values()] == [["asha"], ["ravi"]]
+
+
+def test_a_configured_collection_is_reused_and_setup_never_blanks_it(home, kf):
+    first = provider(home)._cid
+    kfp.KnowledgeFabricMemoryProvider().save_config({"collection_id": "", "user_names": "Asha"}, str(home))
+    assert provider(home)._cid == first
     assert len(kf.collections) == 1
 
 
@@ -50,8 +65,10 @@ def test_system_prompt_has_rules_and_context_without_ids(home, kf):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"platform": "telegram", "user_id": "99", "chat_id": "99"},  # not the owner
-        {"platform": "telegram", "user_id": "42", "chat_id": "-100777"},  # owner, in a group
+        {"platform": "telegram", "user_id": "99", "chat_id": "99", "chat_type": "dm"},  # not the owner
+        {"platform": "telegram", "user_id": "42", "chat_id": "-100777", "chat_type": "group"},  # owner, in a group
+        {"platform": "telegram", "user_id": "42", "chat_id": "42", "chat_type": "channel"},
+        {"platform": "telegram", "user_id": "42", "chat_id": "-100777"},  # older Hermes: no chat_type
         {"platform": "telegram"},  # no identity
     ],
 )
@@ -65,8 +82,16 @@ def test_memory_is_off_for_anyone_but_the_owner_in_a_direct_chat(home, kf, kwarg
     assert kf.sent == [] and kf.recalls == []
 
 
-def test_owner_direct_chat_gets_memory(home, kf):
-    p = provider(home, platform="telegram", user_id="42", chat_id="42")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"user_id": "42", "chat_id": "42", "chat_type": "dm"},
+        {"user_id": "42", "chat_id": "42"},  # older Hermes: no chat_type
+        {"user_id": "42", "chat_id": "9876543", "chat_type": "dm"},  # a direct chat with its own id, as on Discord
+    ],
+)
+def test_owner_direct_chat_gets_memory(home, kf, kwargs):
+    p = provider(home, platform="telegram", **kwargs)
     assert p.system_prompt_block()
     p.sync_turn("hi", "hello", turn_author={"id": "42", "name": "Asha", "is_bot": False})
     drain(p)
@@ -185,3 +210,35 @@ def test_bundled_tools_stand_in_when_kf_cannot_list_them(home, kf):
     schemas = {s["name"]: s for s in provider(home).get_tool_schemas()}
     assert set(schemas) == set(kfp.TOOLS)
     assert "collection_id" not in schemas["memory_write"]["parameters"]["properties"]
+
+
+def test_session_start_does_not_wait_on_kf_twice(home, kf):
+    kf.fail_context = True
+    p = provider(home)
+    assert kf.tools_list_calls == 0
+    assert {s["name"] for s in p.get_tool_schemas()} == set(kfp.TOOLS)
+
+
+def test_shutdown_keeps_turns_that_were_not_sent(home, kf, monkeypatch):
+    monkeypatch.setattr(kfp, "_SHUTDOWN_WAIT", 0.2)
+    p = provider(home)
+    release = threading.Event()
+    real_send = p._client.send_messages
+    p._client.send_messages = lambda *a, **k: (release.wait(5), real_send(*a, **k))[1]  # KF hangs
+    p.sync_turn("first", "one")
+    p.sync_turn("second", "two")
+    time.sleep(0.1)
+    p.shutdown()
+    kept = [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()]
+    release.set()
+    assert kept == ["first", "second"]
+
+
+def test_unsent_file_is_private_and_a_bad_line_does_not_stop_sending(home, kf):
+    p = provider(home)
+    good = json.dumps({"session_id": "s1", "messages": [p._message("s1", "user", "kept", 1)]})
+    p._write_spool(["{not json", json.dumps({"no": "session"}), good])
+    assert stat.S_IMODE(p._spool_path().stat().st_mode) == 0o600
+    p._flush_spool()
+    assert [b["messages"][0]["text"] for b in kf.sent] == ["kept"]
+    assert p._spool_lines() == []

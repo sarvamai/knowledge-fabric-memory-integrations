@@ -12,7 +12,7 @@ import threading
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import pytest
 
@@ -91,6 +91,8 @@ class FakeKF:
         self.fail_messages: list[int] = []
         self.recall_delay = 0.0
         self.fail_tools_list = False
+        self.fail_context = False
+        self.tools_list_calls = 0
         self.lock = threading.Lock()
 
 
@@ -126,6 +128,7 @@ def kf():
             with fake.lock:
                 if url.path == "/mcp/memory":
                     if body["method"] == "tools/list":
+                        fake.tools_list_calls += 1
                         if fake.fail_tools_list:
                             return self._error(503, "unavailable")
                         return self._reply(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": fake.TOOLS}})
@@ -142,12 +145,7 @@ def kf():
                         cid = f"c{len(fake.collections) + 1}"
                         fake.collections[cid] = {"id": cid, "type": "memory", **body}
                         return self._reply(201, {"id": cid})
-                    q = parse_qs(url.query)
-                    offset, limit = int(q["offset"][0]), int(q["limit"][0])
-                    rows = list(fake.collections.values())
-                    return self._reply(
-                        200, {"collections": rows[offset : offset + limit], "has_more": offset + limit < len(rows)}
-                    )
+                    return self._error(404, "no_route")
                 cid, route = parts[3], parts[4]
                 if cid not in fake.collections:
                     return self._error(404, "not_found")
@@ -159,6 +157,8 @@ def kf():
                     fake.sent.append(body)
                     return self._reply(202, {"accepted": len(new), "duplicates": len(body["messages"]) - len(new)})
                 if route == "context":
+                    if fake.fail_context:
+                        return self._error(503, "unavailable")
                     return self._reply(200, {"context": fake.context, "version": 1})
                 if route == "recall":
                     fake.recalls.append(body)
