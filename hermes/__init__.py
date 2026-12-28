@@ -1,14 +1,8 @@
 """Knowledge Fabric memory provider for Hermes Agent.
 
-One Hermes profile is one person's memory: one KF memory collection. Before
-each turn the provider recalls memories for the user's message; after each
-turn it sends the turn to KF, which extracts memories in the background. The
-system prompt carries KF's context block (who the user is, rules, recent
-memories) and the memory rules. KF's memory tools (find, read, write, modify,
-delete) are offered as provider tools.
-
-On messaging platforms memory is on only in direct chats with the owner
-(``owner_ids``); anyone else, and every group chat, gets the agent without memory.
+One Hermes profile is one person's memory: one KF memory collection. Recall
+before each turn, the turn sent to KF after it, KF's context block and memory
+tools. On messaging platforms, only the owner's direct chats get memory.
 """
 
 from __future__ import annotations
@@ -87,7 +81,6 @@ def load_settings(hermes_home: str | Path) -> Settings:
 
 
 def save_settings(hermes_home: str | Path, values: dict[str, Any]) -> None:
-    """Merge ``values`` into the config file; secrets never go here."""
     path = config_path(hermes_home)
     try:
         current = json.loads(path.read_text())
@@ -101,8 +94,7 @@ def save_settings(hermes_home: str | Path, values: dict[str, Any]) -> None:
 
 
 def collection_name(hermes_home: str | Path) -> str:
-    """``hermes-<profile>-<random>``. Unique per install: an API key names an org,
-    not a person, so two people's installs must never meet on one name."""
+    """Unique per install: an API key names an org, so two people's installs must not share a name."""
     home = Path(hermes_home)
     profile = home.name if home.parent.name == "profiles" else "default"
     return f"hermes-{profile}-{secrets.token_hex(4)}"
@@ -111,8 +103,7 @@ def collection_name(hermes_home: str | Path) -> str:
 def ensure_collection(
     client: KFClient, hermes_home: str | Path, settings: Settings, *, timeout: float | None = None
 ) -> str:
-    """The profile's collection id: the configured one, else a new collection,
-    saved for next time. An existing collection is reused only by its id."""
+    """The configured collection id, else a new collection, saved for next time."""
     if settings.collection_id:
         return settings.collection_id
     cid = client.create_collection(
@@ -149,8 +140,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
     @property
     def name(self) -> str:
         return NAME
-
-    # ----- setup ------------------------------------------------------------
 
     def is_available(self) -> bool:
         return bool(_api_key())
@@ -192,7 +181,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         save_settings(hermes_home, {k: v for k, v in values.items() if k != "collection_id" or str(v or "").strip()})
 
     def post_setup(self, hermes_home: str, config: dict[str, Any]) -> None:
-        """Create the profile's collection now, so the first chat has memory."""
         settings = load_settings(hermes_home)
         try:
             client = KFClient(settings.base_url, _api_key())
@@ -201,8 +189,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             print(f"Knowledge Fabric memory collection: {cid}")
         except KFError as e:
             print(f"Could not set up the Knowledge Fabric memory collection: {e}")
-
-    # ----- lifecycle ----------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._home = Path(kwargs["hermes_home"])
@@ -222,23 +208,13 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         if not self._is_owner(self._author):
             return
         self._enabled = True
-        kf_up = True
         try:
             self._context = self._client.context(self._cid, timeout=_CONTEXT_TIMEOUT)
         except KFError as e:
-            kf_up = not e.retryable
             logger.warning("knowledge-fabric: context unavailable (%s)", e.code or e.status)
         if self._settings.memory_tools:
-            # KF's live tool text wins over the snapshot shipped with the plugin;
-            # when KF just failed to answer, don't wait on it a second time.
-            tools = snapshot_tools()
-            if kf_up:
-                try:
-                    tools = self._client.list_tools(timeout=_CONTEXT_TIMEOUT)
-                except KFError as e:
-                    logger.info("knowledge-fabric: using the bundled tool list (%s)", e.code or e.status)
             allowed = TOOLS if self._writes else TOOLS[:2]
-            self._tools = [t for t in tools if t.name in allowed]
+            self._tools = [t for t in bundled_tools() if t.name in allowed]
         if self._writes:
             self._sender = spawn_context_thread(self._send_loop, name="knowledge-fabric-sync")
             self._sender.start()
@@ -295,7 +271,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         batch = [
             self._message(sid, role, text, now + i)
             for i, (role, text) in enumerate(
-                (("user", render.strip_recalled(user_content or "")), ("agent", (assistant_content or "").strip()))
+                (("user", (user_content or "").strip()), ("agent", (assistant_content or "").strip()))
             )
             if text
         ]
@@ -303,14 +279,8 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             self._outbox.put((sid, batch))
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        # Hermes routes tools by the names it reads at registration, before
-        # initialize(); after it, only the session's own tools are offered.
-        if self._home is None:
-            tools = snapshot_tools()
-        elif self._enabled:
-            tools = self._tools
-        else:
-            return []
+        # Hermes reads tool names at registration, before initialize().
+        tools = bundled_tools() if self._home is None else self._tools
         return [
             {"name": t.name, "description": t.description, "parameters": _without_collection(t.parameters)}
             for t in tools
@@ -332,12 +302,11 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             return json.dumps({"result": text})
 
     def shutdown(self) -> None:
-        """Give the sender a moment, then keep on disk whatever it has not sent."""
         if not self._sender:
             return
         self._outbox.put(None)
         self._sender.join(timeout=_SHUTDOWN_WAIT)
-        # The turn being sent may still land; kept too, KF stores it once.
+        # Keep what was not sent; a turn that still lands is stored once (same ids).
         unsent = [self._inflight] if self._sender.is_alive() and self._inflight else []
         while True:
             try:
@@ -348,8 +317,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 unsent.append(item)
         if unsent:
             self._spool(unsent)
-
-    # ----- delivery -----------------------------------------------------------
 
     def _message(self, session_id: str, role: str, text: str, at: int) -> dict[str, Any]:
         # The same id on a resend, so KF stores the message once.
@@ -375,7 +342,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 self._flush_spool()
 
     def _deliver(self, session_id: str, batch: list[dict[str, Any]]) -> bool:
-        """Send one turn; a failure a retry can fix goes to the spool."""
         try:
             self._client.send_messages(self._cid, session_id, batch)
             return True
@@ -390,7 +356,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         return Path(self._home) / NAME / "unsent.jsonl"
 
     def _spool(self, entries: list[tuple[str, list[dict[str, Any]]]]) -> None:
-        """Add turns to the file of unsent ones, keeping the newest ``_SPOOL_MAX``."""
         with self._spool_lock:
             lines = self._spool_lines() + [json.dumps({"session_id": s, "messages": m}) for s, m in entries]
             self._write_spool(lines[-_SPOOL_MAX:])
@@ -412,7 +377,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         os.replace(tmp, path)
 
     def _flush_spool(self) -> None:
-        """Resend turns kept while KF was unreachable, oldest first; stop at the first failure."""
+        """Resend kept turns, oldest first; stop at the first failure a retry can fix."""
         with self._spool_lock:
             lines = self._spool_lines()
         if not lines:
@@ -436,8 +401,6 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         with self._spool_lock:
             self._write_spool(self._spool_lines()[done:])
 
-    # ----- who gets memory ----------------------------------------------------
-
     def _is_owner(self, author_id: Any) -> bool:
         if self._platform in LOCAL_PLATFORMS:
             return True
@@ -447,8 +410,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         return author in self._settings.owner_ids or f"{self._platform}:{author}" in self._settings.owner_ids
 
     def _is_group(self, chat_type: Any, chat_id: Any, user_id: Any) -> bool:
-        """Anything but a direct chat. Without Hermes' ``chat_type``, a chat whose
-        id isn't the person's own counts as a group."""
+        """Not a direct chat. Without ``chat_type``, a chat id that isn't the person's own is a group."""
         if self._platform in LOCAL_PLATFORMS:
             return False
         if chat_type:
@@ -458,8 +420,8 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         return str(chat_id) != str(user_id)
 
 
-def snapshot_tools() -> list[Tool]:
-    """KF's memory tools as of this release (``tools.json``, from KF's MCP tools/list)."""
+def bundled_tools() -> list[Tool]:
+    """KF's memory tools (``tools.json``, a copy of KF's MCP tools/list)."""
     raw = json.loads((Path(__file__).parent / "tools.json").read_text())
     return [Tool(name=t["name"], description=t["description"], parameters=t["parameters"]) for t in raw]
 
@@ -474,7 +436,6 @@ def _list(value: Any) -> tuple[str, ...]:
 
 
 def _without_collection(schema: dict[str, Any]) -> dict[str, Any]:
-    """The tool's parameters without ``collection_id``, which the provider fills in."""
     props = {k: v for k, v in (schema.get("properties") or {}).items() if k != "collection_id"}
     out = {**schema, "properties": props}
     if "required" in schema:

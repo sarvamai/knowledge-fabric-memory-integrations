@@ -35,7 +35,6 @@ _FORGET_RULE = "- If the user asks you to forget something, stop using it in thi
 _KF_ID = re.compile(r"  \[[A-Za-z0-9_-]+\]")
 _KF_HISTORY_HINT = "; memory_read history=true for earlier values)"
 _KF_HEADING = re.compile(r"^(#{1,6}) ", re.MULTILINE)
-_RECALL_BLOCK = re.compile(re.escape(RECALLED_OPEN) + r".*?" + re.escape(RECALLED_CLOSE), re.DOTALL)
 
 
 def rules(tools: Sequence[str] = ()) -> str:
@@ -112,11 +111,6 @@ def recalled(memories: Sequence[Recalled], known: str = "") -> str:
     if not lines:
         return ""
     return "\n".join([RECALLED_OPEN, RECALLED_NOTE, *lines, RECALLED_CLOSE])
-
-
-def strip_recalled(text: str) -> str:
-    """``text`` without any recall block Hermes appended to the user's message."""
-    return _RECALL_BLOCK.sub("", text).strip()
 
 
 def _clean(text: str) -> str:

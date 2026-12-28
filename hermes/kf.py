@@ -52,8 +52,6 @@ class KFClient:
         self._api_key = api_key
         self._timeout = timeout
 
-    # ----- collections ----------------------------------------------------
-
     def create_collection(
         self, name: str, *, user_names: list[str] | None = None, time_zone: str = "", timeout: float | None = None
     ) -> str:
@@ -66,8 +64,6 @@ class KFClient:
             settings["time_zone"] = time_zone
         body = {"type": "memory", "name": name, "memory_settings": settings}
         return str(self._rest("POST", "/api/v1/collections", body, timeout=timeout)["id"])
-
-    # ----- memory ---------------------------------------------------------
 
     def send_messages(self, collection_id: str, session_id: str, messages: list[dict[str, Any]]) -> None:
         self._rest(
@@ -97,15 +93,6 @@ class KFClient:
             for m in data.get("memories") or []
         ]
 
-    # ----- MCP tools --------------------------------------------------------
-
-    def list_tools(self, *, timeout: float | None = None) -> list[Tool]:
-        result = self._mcp("tools/list", {}, timeout=timeout)
-        return [
-            Tool(name=t["name"], description=t.get("description", ""), parameters=t.get("inputSchema") or {})
-            for t in result.get("tools") or []
-        ]
-
     def call_tool(self, name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
         """The tool's text answer. ``KFError`` when the tool reports an error."""
         result = self._mcp("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
@@ -113,8 +100,6 @@ class KFClient:
         if result.get("isError"):
             raise KFError(400, "tool_error", text or "the memory tool failed")
         return text
-
-    # ----- transport --------------------------------------------------------
 
     def _rest(self, method: str, path: str, body: Any = None, *, timeout: float | None = None) -> dict[str, Any]:
         raw = self._send(method, self.base_url + path, body, {}, timeout)

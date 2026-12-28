@@ -60,19 +60,6 @@ class FakeKF:
     """The KF routes the plugin calls, in memory. ``fail_messages`` makes the
     next sends answer that status; ``recall_delay`` slows recall."""
 
-    TOOLS = [
-        {
-            "name": n,
-            "description": f"{n} description",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"collection_id": {"type": "string"}, "query": {"type": "string"}},
-                "required": ["collection_id", "query"],
-            },
-        }
-        for n in ("memory_find", "memory_read", "memory_write", "memory_modify", "memory_delete")
-    ]
-
     def __init__(self) -> None:
         self.collections: dict[str, dict] = {}
         self.sent: list[dict] = []
@@ -90,9 +77,6 @@ class FakeKF:
         ]
         self.fail_messages: list[int] = []
         self.recall_delay = 0.0
-        self.fail_tools_list = False
-        self.fail_context = False
-        self.tools_list_calls = 0
         self.lock = threading.Lock()
 
 
@@ -127,11 +111,6 @@ def kf():
             body = self._body() if method == "POST" else {}
             with fake.lock:
                 if url.path == "/mcp/memory":
-                    if body["method"] == "tools/list":
-                        fake.tools_list_calls += 1
-                        if fake.fail_tools_list:
-                            return self._error(503, "unavailable")
-                        return self._reply(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": fake.TOOLS}})
                     fake.tool_calls.append(body["params"])
                     text = json.dumps({"results": [], "withheld_weak_matches": 0})
                     return self._reply(
@@ -157,8 +136,6 @@ def kf():
                     fake.sent.append(body)
                     return self._reply(202, {"accepted": len(new), "duplicates": len(body["messages"]) - len(new)})
                 if route == "context":
-                    if fake.fail_context:
-                        return self._error(503, "unavailable")
                     return self._reply(200, {"context": fake.context, "version": 1})
                 if route == "recall":
                     fake.recalls.append(body)
