@@ -1,5 +1,5 @@
 // What the model sees of memory: the rules, KF's context block and the
-// per-turn recall block. Wording is Panja's tested product text.
+// per-turn recall block. The wording is the tested text of Sarvam's own assistant.
 
 import type { Recalled } from "../client/kf.js";
 
