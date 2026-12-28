@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { lastTurn, register } from "../src/index.js";
+import { lastTurn, register } from "../src/plugin/index.js";
 
 type Call = { method: string; path: string; body: any };
 

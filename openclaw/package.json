@@ -26,7 +26,7 @@
   },
   "openclaw": {
     "extensions": [
-      "./dist/index.js"
+      "./dist/plugin/index.js"
     ],
     "compat": {
       "pluginApi": ">=2026.12.22"

@@ -64,6 +64,10 @@ For each of your turns: your message and the agent's final reply, with the sessi
 or tool output. Turns KF could not take are kept in `<state dir>/knowledge-fabric/unsent.jsonl`
 (readable by you only) and sent with a later turn.
 
+## Layout
+
+`src/client` talks to KF; `src/plugin` is the OpenClaw entry and hooks, and calls it.
+
 ## Development
 
 ```bash

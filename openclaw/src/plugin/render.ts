@@ -1,7 +1,7 @@
 // What the model sees of memory: the rules, KF's context block and the
 // per-turn recall block. Wording is Panja's tested product text.
 
-import type { Recalled } from "./kf.js";
+import type { Recalled } from "../client/kf.js";
 
 export const RECALLED_OPEN = "<recalled-memories>";
 export const RECALLED_CLOSE = "</recalled-memories>";

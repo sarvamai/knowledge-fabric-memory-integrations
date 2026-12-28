@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
 import { textResult } from "openclaw/plugin-sdk/tool-results";
-import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "./kf.js";
+import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "../client/kf.js";
 import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./render.js";
 
 export const ID = "knowledge-fabric";
@@ -27,7 +27,7 @@ type Audience = { kind: string; agentId?: string } | undefined;
 type Turn = { sessionId: string; messages: Message[] };
 
 // KF's memory tools: a copy of KF's MCP tools/list.
-const TOOLS = JSON.parse(readFileSync(new URL("../tools.json", import.meta.url), "utf8")) as BundledTool[];
+const TOOLS = JSON.parse(readFileSync(new URL("../../tools.json", import.meta.url), "utf8")) as BundledTool[];
 
 type Config = {
   apiKey: string;
