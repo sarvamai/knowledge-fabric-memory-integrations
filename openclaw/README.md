@@ -11,12 +11,14 @@ person's memory, kept in one KF memory collection of its own.
 
 ## Install
 
-Until it is on ClawHub, link a checkout:
+Until it is on ClawHub, build and install the packed plugin:
 
 ```bash
-cd openclaw && npm ci --ignore-scripts && npm run build
-openclaw plugins install --link . --force --accept-capabilities
+cd openclaw && npm ci --ignore-scripts && npm run build && npm pack
+openclaw plugins install ./sarvam-sarvam-knowledge-fabric-0.1.0.tgz --force --accept-capabilities
 ```
+
+(Linking the checkout with `--link` loads but fails at run time: install the tarball.)
 
 The plugin reads and adds to the conversation, so it declares `conversationAccess: ["read"]`;
 `--accept-capabilities` approves that. Then set your key and, if you like, your names:
@@ -49,14 +51,19 @@ The key can instead come from `SARVAM_KNOWLEDGE_FABRIC_API_KEY` in the Gateway's
 | `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn |
 
 A collection is reused only by its id: an API key belongs to an org, so two people on one key each
-get their own. The created id is kept in `<state dir>/sarvam-knowledge-fabric/collection.json`.
+get their own. The created id is saved to the plugin's `collectionId` in your OpenClaw config.
 
 ## Who gets memory
 
-Only turns OpenClaw marks as the owner's private memory audience (`memoryAudience.kind` is
-`owner-private`): your own direct chats, and agents you spawn from them. Other senders, group chats,
-channels, threads and incognito sessions get no memory: nothing of theirs is stored and none of yours
-is shown. Cron and heartbeat runs read memory but store nothing.
+Every session of this OpenClaw install reads and writes the one memory, as other OpenClaw memory
+plugins do, with these exceptions:
+
+- Incognito sessions get no memory.
+- A session OpenClaw marks as not the owner's (its `memoryAudience`, when it provides one) gets none.
+- Cron, heartbeat and subagent runs read memory but store nothing and get no write tools.
+- A message OpenClaw marks as sent by someone other than the owner is not stored.
+
+If other people can message your agent, what they are told can draw on your memory.
 
 ## What is sent to KF
 

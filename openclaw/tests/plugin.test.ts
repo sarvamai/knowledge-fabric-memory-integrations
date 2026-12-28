@@ -49,16 +49,20 @@ function load(kf: FakeKF, config: Record<string, unknown> = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), "kf-openclaw-"));
   const hooks: Hooks = {};
   const tools: Record<string, (ctx: any) => any> = {};
+  const saved: any = {}; // stands in for openclaw.json
   const api = {
     pluginConfig: { apiKey: "sk_test_key", baseUrl: "http://kf.test", userNames: ["Asha Rao", "Asha"], ...config },
     logger: { debug() {}, info() {}, warn() {}, error() {} },
-    runtime: { state: { resolveStateDir: () => stateDir } },
+    runtime: {
+      state: { resolveStateDir: () => stateDir },
+      config: { mutateConfigFile: async ({ mutate }: any) => void mutate(saved) },
+    },
     registerMemoryCapability() {},
     on: (name: string, handler: Hooks[string]) => (hooks[name] = handler),
     registerTool: (factory: (ctx: any) => any, opts: { name: string }) => (tools[opts.name] = factory),
   };
   register(api as any);
-  return { hooks, tools, stateDir };
+  return { hooks, tools, stateDir, saved };
 }
 
 const OWNER = { memoryAudience: { kind: "owner-private", agentId: "main" }, agentId: "main", sessionKey: "agent:main:main", sessionId: "s1" };
@@ -96,8 +100,7 @@ test("an owner turn gets rules, context without ids, and a recall block", async 
 });
 
 test.each([
-  ["another sender or a group", { ...OWNER, memoryAudience: { kind: "conversation", agentId: "main", sessionKey: "k", sessionId: "s" } }],
-  ["no audience", { ...OWNER, memoryAudience: undefined }],
+  ["a session OpenClaw marks as not the owner's", { ...OWNER, memoryAudience: { kind: "conversation", agentId: "main", sessionKey: "k", sessionId: "s" } }],
   ["another agent's audience", { ...OWNER, memoryAudience: { kind: "owner-private", agentId: "other" } }],
   ["an incognito session", { ...OWNER, sessionKey: "agent:main:dashboard:incognito-abc" }],
 ])("memory is off for %s", async (_name, ctx) => {
@@ -108,12 +111,38 @@ test.each([
   expect(kf.calls).toEqual([]);
 });
 
-test("the collection is created once and kept across restarts", async () => {
-  const first = load(kf);
-  await first.hooks.before_prompt_build({ prompt: "hello there", messages: [] }, OWNER);
-  await first.hooks.before_prompt_build({ prompt: "hello again", messages: [] }, OWNER);
+test("memory is on when OpenClaw gives no audience, as it does in CLI and Gateway runs", async () => {
+  const { hooks, tools } = load(kf);
+  const ctx = { ...OWNER, memoryAudience: undefined, trigger: "user" };
+  expect((await hooks.before_prompt_build({ prompt: "where should I eat?", messages: [] }, ctx)).prependSystemContext).toContain("## Memory");
+  await hooks.agent_end(TURN, ctx);
+  expect(kf.sent()).toHaveLength(1);
+  expect(tools.memory_write(ctx)).not.toBeNull();
+});
+
+test("a subagent reads memory but stores nothing and gets no write tools", async () => {
+  const { hooks, tools } = load(kf);
+  const ctx = { ...OWNER, memoryAudience: undefined, sessionKey: "agent:main:subagent:abc" };
+  expect(await hooks.before_prompt_build({ prompt: "where should I eat?", messages: [] }, ctx)).toBeDefined();
+  await hooks.agent_end(TURN, ctx);
+  expect(kf.sent()).toEqual([]);
+  expect(tools.memory_find(ctx)).not.toBeNull();
+  expect(tools.memory_write(ctx)).toBeNull();
+});
+
+test("a message OpenClaw marks as someone else's is not stored", async () => {
+  const { hooks } = load(kf);
+  const messages = [{ role: "user", content: "I'm vegan", timestamp: 1, __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "ok", timestamp: 2 }];
+  await hooks.agent_end({ success: true, messages }, { ...OWNER, memoryAudience: undefined });
+  expect(kf.sent()).toEqual([]);
+});
+
+test("the collection is created once and its id saved to the plugin's config", async () => {
+  const { hooks, saved } = load(kf);
+  await hooks.before_prompt_build({ prompt: "hello there", messages: [] }, OWNER);
+  await hooks.before_prompt_build({ prompt: "hello again", messages: [] }, OWNER);
   expect(kf.collections).toHaveLength(1);
-  expect(JSON.parse(readFileSync(join(first.stateDir, "sarvam-knowledge-fabric", "collection.json"), "utf8"))).toEqual({ collectionId: "c1" });
+  expect(saved.plugins.entries["sarvam-knowledge-fabric"].config).toEqual({ collectionId: "c1" });
 });
 
 test("a configured collection id is used and none is created", async () => {

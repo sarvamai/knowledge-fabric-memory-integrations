@@ -2,14 +2,14 @@
 //
 // One OpenClaw install is one person's memory: one KF memory collection.
 // Recall before each turn, the turn sent to KF after it, KF's context block
-// and memory tools. Memory is used only where OpenClaw says the audience is
-// the owner's private memory (`memoryAudience.kind === "owner-private"`).
+// and memory tools, in every session except incognito ones and those OpenClaw
+// marks as not the owner's (`memoryAudience`, when it gives one).
 
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
+import { isCronSessionKey, isIncognitoSessionKey, isSubagentSessionKey } from "openclaw/plugin-sdk/routing";
 import { textResult } from "openclaw/plugin-sdk/tool-results";
 import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "../client/kf.js";
 import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./render.js";
@@ -50,11 +50,20 @@ function readConfig(raw: Record<string, unknown> = {}): Config {
   };
 }
 
-/** The owner's private memory may be used: OpenClaw's own audience, never inferred from ids. */
-function ownerPrivate(ctx: { memoryAudience?: Audience; agentId?: string; sessionKey?: string }): boolean {
+type Ctx = { memoryAudience?: Audience; agentId?: string; sessionKey?: string; trigger?: string };
+
+/** Memory may be read. OpenClaw often gives no audience; when it does, only the owner's counts. */
+function readable(ctx: Ctx): boolean {
+  if (isIncognitoSessionKey(ctx.sessionKey)) return false;
   const audience = ctx.memoryAudience;
-  if (audience?.kind !== "owner-private" || isIncognitoSessionKey(ctx.sessionKey)) return false;
-  return !ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId;
+  if (!audience) return true;
+  return audience.kind === "owner-private" && (!ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId);
+}
+
+/** Memory may be written: a person's own turn, not a cron, heartbeat or subagent run. */
+function writable(ctx: Ctx): boolean {
+  if (!readable(ctx) || ctx.trigger === "cron" || ctx.trigger === "heartbeat") return false;
+  return !isCronSessionKey(ctx.sessionKey) && !isSubagentSessionKey(ctx.sessionKey);
 }
 
 function textOf(message: unknown): string {
@@ -75,6 +84,8 @@ export function lastTurn(messages: readonly unknown[], sessionId: string, source
     if (role(i) === "user" && stripRecalled(textOf(messages[i]))) user = i;
   }
   if (user < 0) return [];
+  // A message OpenClaw marks as someone else's is not the owner's to remember.
+  if ((messages[user] as { __openclaw?: { senderIsOwner?: boolean } }).__openclaw?.senderIsOwner === false) return [];
   let agent = -1;
   for (let i = messages.length - 1; i > user && agent < 0; i--) {
     if (role(i) === "assistant" && textOf(messages[i]).trim()) agent = i;
@@ -109,7 +120,6 @@ export function register(api: OpenClawPluginApi): void {
   }
   const kf = new KFClient(config.baseUrl, config.apiKey);
   const stateDir = join(api.runtime.state.resolveStateDir(), ID);
-  const collectionFile = join(stateDir, "collection.json");
   const spoolFile = join(stateDir, "unsent.jsonl");
   const contexts = new Map<string, string>();
   let collection: Promise<string> | undefined;
@@ -121,20 +131,22 @@ export function register(api: OpenClawPluginApi): void {
     renameSync(`${file}.tmp`, file);
   };
 
-  // The configured collection, else the one created earlier, else a new one.
-  // An existing collection is reused only by its id: an API key names an org, not a person.
+  // The configured collection, else a new one whose id is saved to the plugin's
+  // config: the state dir does not outlive a one-shot run. An existing collection
+  // is reused only by its id: an API key names an org, not a person.
   const collectionId = (): Promise<string> => {
     collection ??= (async () => {
       if (config.collectionId) return config.collectionId;
-      try {
-        const saved = JSON.parse(readFileSync(collectionFile, "utf8")).collectionId;
-        if (typeof saved === "string" && saved) return saved;
-      } catch {
-        // not created yet
-      }
       const name = `openclaw-${randomBytes(4).toString("hex")}`;
       const id = await kf.createCollection(name, config.userNames, CONTEXT_TIMEOUT_MS);
-      writePrivate(collectionFile, JSON.stringify({ collectionId: id }));
+      await api.runtime.config.mutateConfigFile({
+        afterWrite: { mode: "none", reason: "memory collection id saved" },
+        mutate: (draft) => {
+          const plugins = ((draft as Record<string, any>).plugins ??= {});
+          const entry = ((plugins.entries ??= {})[ID] ??= {});
+          entry.config = { ...entry.config, collectionId: id };
+        },
+      });
       log.info(`${ID}: created memory collection ${id}`);
       return id;
     })().catch((err) => {
@@ -209,7 +221,7 @@ export function register(api: OpenClawPluginApi): void {
   };
 
   api.on("before_prompt_build", async (event, ctx) => {
-    if (!ownerPrivate(ctx)) return undefined;
+    if (!readable(ctx)) return undefined;
     const cid = await collectionId();
     if (!cid) return undefined;
     const sessionKey = ctx.sessionKey ?? ctx.sessionId ?? "";
@@ -236,8 +248,7 @@ export function register(api: OpenClawPluginApi): void {
   });
 
   api.on("agent_end", async (event, ctx) => {
-    // Cron and heartbeat runs read memory but are not the user speaking.
-    if (!event.success || !ownerPrivate(ctx) || ctx.trigger === "cron" || ctx.trigger === "heartbeat") return;
+    if (!event.success || !writable(ctx)) return;
     const sessionId = ctx.sessionId ?? ctx.sessionKey;
     if (!sessionId) return;
     const messages = lastTurn(event.messages ?? [], sessionId, "openclaw");
@@ -262,7 +273,7 @@ export function register(api: OpenClawPluginApi): void {
     const writes = (WRITE_TOOLS as readonly string[]).includes(tool.name);
     api.registerTool(
       (ctx) => {
-        if (!ownerPrivate(ctx)) return null;
+        if (!(writes ? writable(ctx) : readable(ctx))) return null;
         return {
           name: tool.name,
           label: tool.name,
