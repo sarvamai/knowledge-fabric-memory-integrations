@@ -1,41 +1,31 @@
-# shift-left-security-template
+# Knowledge Fabric memory integrations
 
-Base template for sarvamai repos with the org-wide **shift-left security** CI
-wired in by default.
+Plugins and adapters that give agent harnesses Knowledge Fabric (KF) memory. KF does the work: it
+stores each conversation, extracts memories in the background and answers recall. Each integration
+here is a thin client that calls KF at the right points in its harness.
 
-## Shift-left flow
+| Folder | Harness | Status |
+|---|---|---|
+| [`hermes/`](hermes/) | [Hermes Agent](https://github.com/NousResearch/hermes-agent) memory provider | v0.1 |
 
-```
-<your repo> ──> sarvamai/security-redirect ──> sarvamai/security-workflows
-   (CI)            (reusable @v2)                 (central security stage)
-```
+## How every integration maps to KF
 
-Your repo only maintains the thin trigger workflow in
-`.github/workflows/ci.yml`. It calls the org's reusable `security-redirect`
-workflow (pinned to `@v2`), which runs the centrally-maintained security
-stage (Trivy image + filesystem scanning, SARIF upload to the Security tab,
-PR findings as comments). Security logic is upgraded centrally — repos get it
-for free by staying on the pinned version.
+| Harness moment | KF route |
+|---|---|
+| Session start: what the agent knows about the user | `GET /api/v1/collections/:id/context` |
+| Before each turn: memories for the user's message | `POST /api/v1/collections/:id/recall` |
+| After each turn: the user's and the agent's messages | `POST /api/v1/collections/:id/messages` |
+| The model asks for more, or the user asks to save, change or forget | KF's memory MCP tools (`/mcp/memory`) |
 
-## What's included
+Recall and the context block fail soft: when KF is slow or down the agent answers without memory.
+Turns KF couldn't take are kept on disk and sent later.
 
-| File | Purpose |
-|------|---------|
-| `.github/workflows/ci.yml` | Trigger-only CI: runs `shift-left-security`, then `build-and-test`. |
-| `Dockerfile` | Placeholder image that the Trivy scan targets. Replace with your service's real image. |
+## Conventions
 
-## Using it
+- One folder per integration, self-contained, so a harness can install the folder on its own.
+- No dependencies beyond the language's standard library where the harness pins its own (Hermes).
+- Tests run without the harness or KF: each folder has stand-ins for both.
+- Tool names and descriptions are KF's, unchanged (`hermes/tools.json` is a snapshot of KF's MCP
+  tools/list; refresh it when KF changes the tools).
 
-1. Create a new repo from this template (**Use this template**), or copy the
-   two files above into an existing repo.
-2. Point `dockerfile_path` in `ci.yml` at your Dockerfile if it isn't at the
-   repo root (e.g. `tools/Dockerfile`).
-3. Fill in the real `Build` / `Test` steps in the `build-and-test` job.
-
-## Defaults & knobs
-
-- `trivy_fs_enabled: true` — dependency/filesystem scanning is **on** by
-  default. Flip to `false` only with a documented reason.
-- Permissions follow least privilege: top-level is `contents: read`; the
-  security job adds `security-events: write`, `actions: read`, and
-  `pull-requests: write` (needed to post scan findings on PRs).
+The `Dockerfile` is the org template's; CI's security scan reads it.
