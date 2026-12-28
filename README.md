@@ -7,6 +7,7 @@ here is a thin client that calls KF at the right points in its harness.
 | Folder | Harness | Status |
 |---|---|---|
 | [`hermes/`](hermes/) | [Hermes Agent](https://github.com/NousResearch/hermes-agent) memory provider | v0.1 |
+| [`openclaw/`](openclaw/) | [OpenClaw](https://github.com/openclaw/openclaw) memory plugin | v0.1 |
 
 ## How every integration maps to KF
 
@@ -25,7 +26,7 @@ Turns KF couldn't take are kept on disk and sent later.
 - One folder per integration, self-contained, so a harness can install the folder on its own.
 - No dependencies beyond the language's standard library where the harness pins its own (Hermes).
 - Tests run without the harness or KF: each folder has stand-ins for both.
-- Tool names and descriptions are KF's, unchanged (`hermes/tools.json` is a snapshot of KF's MCP
-  tools/list; refresh it when KF changes the tools).
+- Tool names and descriptions are KF's, unchanged (each folder's `tools.json` is a copy of KF's MCP
+  tools/list; refresh them when KF changes the tools).
 
 The `Dockerfile` is the org template's; CI's security scan reads it.

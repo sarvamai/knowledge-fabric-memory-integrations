@@ -1,0 +1,74 @@
+# Knowledge Fabric memory for OpenClaw
+
+An OpenClaw memory plugin (`kind: "memory"`, id `knowledge-fabric`). One OpenClaw install is one
+person's memory, kept in one KF memory collection of its own.
+
+- **Before each turn** (`before_prompt_build`) it adds the memory rules and KF's context block to the
+  system prompt, and memories recalled for your message as a `<recalled-memories>` block.
+- **After each turn** (`agent_end`) it sends your message and the agent's final reply to KF, which
+  extracts memories in the background.
+- **Tools**: KF's `memory_find`, `memory_read`, `memory_write`, `memory_modify`, `memory_delete`.
+
+## Install
+
+Until it is on ClawHub, link a checkout:
+
+```bash
+cd openclaw && npm ci --ignore-scripts && npm run build
+openclaw plugins install --link . --force --accept-capabilities
+```
+
+The plugin reads and adds to the conversation, so it declares `conversationAccess: ["read"]`;
+`--accept-capabilities` approves that. Then set your key and, if you like, your names:
+
+```json
+{
+  "plugins": {
+    "slots": { "memory": "knowledge-fabric" },
+    "entries": {
+      "knowledge-fabric": {
+        "enabled": true,
+        "config": { "apiKey": "sk_...", "userNames": ["Asha Rao", "Asha"] }
+      }
+    }
+  }
+}
+```
+
+The key can instead come from `KNOWLEDGE_FABRIC_API_KEY` in the Gateway's environment.
+
+## Config
+
+| Key | Default | |
+|---|---|---|
+| `apiKey` | `KNOWLEDGE_FABRIC_API_KEY` | KF API key |
+| `baseUrl` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL |
+| `collectionId` | created on first use | paste an existing id to reuse a memory, e.g. from another machine |
+| `userNames` | | names you go by, full name first (set when the collection is created) |
+| `recallLimit` | `5` | memories recalled per turn |
+| `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn |
+
+A collection is reused only by its id: an API key belongs to an org, so two people on one key each
+get their own. The created id is kept in `<state dir>/knowledge-fabric/collection.json`.
+
+## Who gets memory
+
+Only turns OpenClaw marks as the owner's private memory audience (`memoryAudience.kind` is
+`owner-private`): your own direct chats, and agents you spawn from them. Other senders, group chats,
+channels, threads and incognito sessions get no memory: nothing of theirs is stored and none of yours
+is shown. Cron and heartbeat runs read memory but store nothing.
+
+## What is sent to KF
+
+For each of your turns: your message and the agent's final reply, with the session id. Not tool calls
+or tool output. Turns KF could not take are kept in `<state dir>/knowledge-fabric/unsent.jsonl`
+(readable by you only) and sent with a later turn.
+
+## Development
+
+```bash
+npm ci --ignore-scripts
+npm run typecheck && npm test && npm run build
+```
+
+Tests stub `fetch` and the plugin API; type-checking runs against the real `openclaw` SDK.

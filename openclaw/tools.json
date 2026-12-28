@@ -1,0 +1,158 @@
+[
+  {
+    "name": "memory_delete",
+    "description": "Delete one memory for good, by id. Call it only when the user explicitly asks you to delete, remove or forget something specific from memory (\"forget that I live in Pune\", \"delete that memory\"). Never call it on your own initiative: not to correct or update a memory (when the user changes or corrects something, just reply; memory updates itself from the conversation), not to resolve a conflict, not to tidy up. Find the memory's id with memory_find first; if it is unclear which memory the user means, ask. Delete only what the user asked to delete, one call per memory.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "collection_id": {
+          "type": "string",
+          "description": "The memory collection's id."
+        },
+        "memory_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The id of the memory to delete, as memory_find or memory_read gives it."
+        }
+      },
+      "required": [
+        "collection_id",
+        "memory_id"
+      ]
+    }
+  },
+  {
+    "name": "memory_find",
+    "description": "Search the user's long-term memory. Returns matching memories with ids; weak matches are withheld and counted. With from/to and an empty query, lists every memory dated in that range (use it to count or order things: every trip in March, every book finished this year).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "collection_id": {
+          "type": "string",
+          "description": "The memory collection's id."
+        },
+        "query": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "fact",
+            "preference",
+            "event",
+            "procedure"
+          ]
+        },
+        "about": {
+          "type": "string",
+          "description": "A person, place, organisation or thing by name: only memories about it, with its summary first. With an empty query, lists them. For the user themself, \"user\", but only to list what memory knows about them; to look up something specific, leave about empty."
+        },
+        "from": {
+          "type": "string",
+          "description": "YYYY-MM-DD: only memories of what happened (or is planned) on or after this day"
+        },
+        "to": {
+          "type": "string",
+          "description": "YYYY-MM-DD: only memories of what happened (or is planned) on or before this day"
+        },
+        "said_from": {
+          "type": "string",
+          "description": "YYYY-MM-DD: only memories said in a conversation on or after this day"
+        },
+        "said_to": {
+          "type": "string",
+          "description": "YYYY-MM-DD: only memories said in a conversation on or before this day"
+        },
+        "as_of": {
+          "type": "string",
+          "description": "YYYY-MM-DD: memory as recorded on that date"
+        }
+      },
+      "required": [
+        "collection_id",
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "memory_modify",
+    "description": "Replace one memory, by id, with new text. Call it only when the user explicitly asks you to change what memory holds (\"update your memory: my daughter is called Asha\", \"change what you remember about my job\", \"that memory is wrong\"). Never call it on your own initiative: when the user mentions a change in conversation, just reply; memory updates itself from the conversation. Find the memory's id with memory_find first; if it is unclear which memory the user means, ask. text is the whole memory as it should now read, a statement that stands on its own (\"The user's daughter is called Asha.\"), never the change or the correction (\"Asha, not Anya\"). Write dates as dates (\"went to Lisbon on 2026-12-12\"), not \"last week\".",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "collection_id": {
+          "type": "string",
+          "description": "The memory collection's id."
+        },
+        "memory_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The id of the memory to replace, as memory_find or memory_read gives it."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "The whole memory as it should now read, not the change."
+        }
+      },
+      "required": [
+        "collection_id",
+        "memory_id",
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "memory_read",
+    "description": "Read memories in full by id, with evidence. history=true also returns the earlier versions; source=true adds the conversation exchange each piece of evidence was taken from.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "collection_id": {
+          "type": "string",
+          "description": "The memory collection's id."
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "history": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "collection_id",
+        "ids"
+      ]
+    }
+  },
+  {
+    "name": "memory_write",
+    "description": "Save one new memory, as text. Call it only when the user explicitly asks you to remember or save something (\"remember that my daughter is called Asha\", \"save this to memory\", \"note that I prefer window seats\"). Never call it on your own initiative: when the user mentions something in conversation, just reply; memory updates itself from the conversation. text is the whole memory, a statement that stands on its own (\"The user's daughter is called Asha.\"), one thing per call. Write dates as dates (\"went to Lisbon on 2026-12-12\"), not \"last week\".",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "collection_id": {
+          "type": "string",
+          "description": "The memory collection's id."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "The whole memory, a statement that stands on its own, at most 1,000 characters."
+        }
+      },
+      "required": [
+        "collection_id",
+        "text"
+      ]
+    }
+  }
+]

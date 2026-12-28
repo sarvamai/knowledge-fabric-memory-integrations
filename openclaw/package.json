@@ -1,0 +1,38 @@
+{
+  "name": "@sarvam/openclaw-knowledge-fabric",
+  "version": "0.1.0",
+  "description": "Knowledge Fabric memory for OpenClaw: recall before each turn, each turn sent for extraction, and memory tools.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "tools.json",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.22"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "openclaw": "2026.12.22",
+    "typescript": "5.9.3",
+    "vitest": "4.0.16"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.12.22"
+    },
+    "build": {
+      "openclawVersion": "2026.12.22"
+    }
+  }
+}
