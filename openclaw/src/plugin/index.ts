@@ -91,9 +91,17 @@ function userTurn(ctx: { trigger?: string; inputProvenance?: { kind?: string } }
   return ctx.trigger === "user" && (ctx.inputProvenance?.kind ?? "external_user") === "external_user";
 }
 
+type Stamped = { provenance?: { kind?: string }; __openclaw?: { senderIsOwner?: boolean } } | null;
+
+/** A message a person sent. OpenClaw writes user messages of its own (a system event, a cron
+ * reminder, a subagent's report, "continue from the transcript") and marks them not the owner's. */
+function fromPerson(message: unknown): boolean {
+  return ((message as Stamped)?.provenance?.kind ?? "external_user") === "external_user";
+}
+
 /** Someone other than the owner has spoken in this session, so what is put in its prompt reaches them too. */
 function othersPresent(messages: readonly unknown[]): boolean {
-  return messages.some((m) => (m as { __openclaw?: { senderIsOwner?: boolean } } | null)?.__openclaw?.senderIsOwner === false);
+  return messages.some((m) => fromPerson(m) && (m as Stamped)?.__openclaw?.senderIsOwner === false);
 }
 
 function textOf(message: unknown): string {
@@ -116,11 +124,9 @@ function modelText(message: unknown): string {
 /** The person's last message and the agent's last reply after it, as KF messages. */
 export function lastTurn(messages: readonly unknown[], sessionId: string, metadata: Record<string, string>): Message[] {
   const role = (i: number) => (messages[i] as { role?: unknown } | null)?.role;
-  // OpenClaw writes user messages of its own ("continue from the transcript", another session's report).
-  const theirs = (i: number) => ((messages[i] as { provenance?: { kind?: string } }).provenance?.kind ?? "external_user") === "external_user";
   let user = -1;
   for (let i = messages.length - 1; i >= 0 && user < 0; i--) {
-    if (role(i) === "user" && theirs(i) && ownWords(textOf(messages[i]))) user = i;
+    if (role(i) === "user" && fromPerson(messages[i]) && ownWords(textOf(messages[i]))) user = i;
   }
   if (user < 0 || isSessionStart(ownWords(textOf(messages[user])))) return [];
   // A message OpenClaw marks as someone else's is not the owner's to remember.

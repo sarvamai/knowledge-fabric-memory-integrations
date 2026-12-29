@@ -588,9 +588,19 @@ test("OpenClaw's own /new prompt gets the context block but no recall, and is no
 
 test("once someone other than the owner has spoken in a session, nothing more of the owner's goes into its prompt", async () => {
   const { ask } = load(kf, { collectionId: "mine" });
-  const messages = [{ role: "user", content: "hi, I'm Ravi", __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Hello Ravi." }];
+  // As OpenClaw stamps a person's message.
+  const messages = [{ role: "user", content: "hi, I'm Ravi", provenance: { kind: "external_user" }, __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Hello Ravi." }];
   expect(await ask("what's their cat called?", OWNER, messages)).toBeUndefined();
   expect(kf.calls).toEqual([]);
+});
+
+test.each(["internal_system", "inter_session"])("a message of OpenClaw's own (%s) does not lock the owner out of memory", async (kind) => {
+  // A system event, a main-session cron reminder and a subagent's report all arrive as this.
+  const { tools, ask } = load(kf, { collectionId: "mine" });
+  const messages = [{ role: "user", content: "Reminder: stand-up at ten.", provenance: { kind }, __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Noted." }];
+  expect((await ask("where should I eat tonight?", OWNER, messages)).prependContext).toContain("Baner");
+  await tools.memory_write(OWNER).execute("call-1", { text: "x" });
+  expect(kf.calls.at(-1)?.path).toBe("/mcp/memory");
 });
 
 test.each([
