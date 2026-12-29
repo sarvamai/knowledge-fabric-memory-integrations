@@ -470,7 +470,7 @@ def test_a_late_context_block_is_not_a_failure_and_is_used_when_it_arrives(home,
     assert "vegetarian" not in p.system_prompt_block()
     kf.recall_delay = 1.0
     assert p.prefetch("where should I eat?") == ""  # one slow recall on top of the late block
-    assert p._breaker.allows()  # turns are still sent, not put on disk
+    assert p._breaker.allows("read") and p._breaker.allows("send")  # turns are still sent, not put on disk
     p._start.done(5)
     assert "vegetarian" in p.system_prompt_block()
 
@@ -484,8 +484,8 @@ def test_half_an_emoji_does_not_lose_the_turn(home, kf):
 
 def test_a_tool_call_does_not_wait_for_a_kf_that_is_down(home, kf):
     p = provider(home)
-    p._breaker.failed(None)
-    p._breaker.failed(None)
+    p._breaker.failed("read", None)
+    p._breaker.failed("read", None)
     started = time.time()
     assert "error" in json.loads(p.handle_tool_call("memory_find", {"query": "food"}))
     assert time.time() - started < 0.1 and kf.tool_calls == []
@@ -509,3 +509,25 @@ def test_a_second_initialize_starts_clean(home, kf):
     p.initialize("s2", hermes_home=str(home), platform="telegram", user_id="99", chat_id="99", chat_type="dm")
     assert ended(first_sender) and p._sender is None  # one sender at most
     assert p.system_prompt_block() == "" and p.get_tool_schemas() == [] and p._cid == ""  # nothing of the owner's
+
+
+def test_sends_that_work_do_not_hide_a_recall_that_is_down(home, kf):
+    p = provider(home)
+    p.system_prompt_block()
+    kf.fail_recalls = [503] * 6
+    for i in range(6):
+        p.prefetch(f"question number {i}")
+        p.sync_turn(f"turn {i}", "ok")
+        drain(p)
+    assert len(kf.recalls) == 2  # then paused, so a turn stops paying the recall deadline
+    assert len(kf.sent) == 6 and p._spool_lines() == []  # and sends go on
+
+
+def test_a_collection_id_that_cannot_be_saved_is_still_used(tmp_path, kf, monkeypatch):
+    monkeypatch.setenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY", "sk_test_key")
+    kfp.save_settings(tmp_path, {"base_url": kf.url})
+    monkeypatch.setattr(kfp, "save_settings", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+    p = provider(tmp_path)
+    p.sync_turn("hello", "hi")
+    drain(p)
+    assert len(kf.collections) == 1 and len(kf.sent) == 1

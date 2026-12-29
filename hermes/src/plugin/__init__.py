@@ -146,7 +146,11 @@ def ensure_collection(client: KFClient, hermes_home: str | Path, *, timeout: flo
             time_zone=settings.time_zone,
             timeout=timeout,
         )
-        save_settings(hermes_home, {"collection_id": cid})
+        try:
+            save_settings(hermes_home, {"collection_id": cid})
+        except (OSError, SettingsError):
+            # Still used by this session: the next one would otherwise create another.
+            logger.warning("%s: could not save collection_id %s to config.json; set it there yourself", NAME, cid)
         return cid
 
 
@@ -174,36 +178,50 @@ class _Call:
 
 class _Breaker:
     """Stops calling a KF that is down: after two failures in a row, no call for
-    30 s, then one probe. A refused key or a missing collection turns memory off
-    for the session, since a retry will not fix it."""
+    30 s, then one probe. Reads (recall, context, tools) and sends are counted
+    apart, so sends that work do not hide a recall that does not. A refused key or
+    a missing collection turns all of memory off for the session."""
 
     def __init__(self) -> None:
-        self._failures = 0
-        self._open_until = 0.0
+        self._failures = {"read": 0, "send": 0}
+        self._open_until = {"read": 0.0, "send": 0.0}
+        self._down = {"read": False, "send": False}
         self.latched = False
         self._lock = threading.Lock()
 
-    def allows(self) -> bool:
-        return not self.latched and _now() >= self._open_until
+    def allows(self, kind: str) -> bool:
+        return not self.latched and _now() >= self._open_until[kind]
 
-    def succeeded(self) -> None:
+    def succeeded(self, kind: str) -> None:
         with self._lock:
-            self._failures = 0
+            self._failures[kind] = 0
+            self._down[kind] = False
 
-    def failed(self, error: BaseException | None) -> None:
+    def failed(self, kind: str, error: BaseException | None) -> None:
         """``error`` is None when the call ran out of time."""
         status = error.status if isinstance(error, KFError) else 0
         with self._lock:
-            if status in (401, 403, 404):
+            if status in _FIXABLE:
                 if not self.latched:
                     logger.warning("%s: KF refused the key or the collection (%s); memory is off", NAME, status)
                 self.latched = True
             elif status == 429 and error.retry_after:
-                self._open_until = _now() + min(error.retry_after, _RETRY_AFTER_MAX)
+                # The limit is the key's: every kind of call waits.
+                until = _now() + min(error.retry_after, _RETRY_AFTER_MAX)
+                self._open_until = {"read": until, "send": until}
             elif status == 0 or status == 429 or status >= 500:
-                self._failures += 1
-                if self._failures >= _BREAKER_FAILURES:
-                    self._open_until = _now() + _BREAKER_COOLDOWN
+                self._failures[kind] += 1
+                if self._failures[kind] < _BREAKER_FAILURES:
+                    return
+                self._open_until[kind] = _now() + _BREAKER_COOLDOWN
+                if not self._down[kind]:  # once per outage, not once per probe
+                    logger.warning(
+                        "%s: KF is not answering %s calls (%s); paused, retried every 30 s",
+                        NAME,
+                        kind,
+                        _describe(error),
+                    )
+                self._down[kind] = True
 
 
 def _fail_open(default: Callable[[], Any]) -> Callable[..., Any]:
@@ -372,9 +390,9 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         self._start = None
         if call.error is None:
             self._context = str(call.result or "")
-            self._breaker.succeeded()
+            self._breaker.succeeded("read")
         else:
-            self._breaker.failed(call.error)
+            self._breaker.failed("read", call.error)
             logger.info("%s: no context block (%s)", NAME, _describe(call.error))
 
     @_fail_open(str)
@@ -403,7 +421,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 return self._recall_block
         self._settle(0.0)
         client, cid, settings = self._client, self._cid, self._settings
-        if not cid or not self._breaker.allows():
+        if not cid or not self._breaker.allows("read"):
             return ""
         if self._recall is not None and not self._recall.done(0.0):
             return ""  # the last recall has not come back: no second thread behind it
@@ -415,10 +433,10 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             f"{NAME}-recall",
         )
         if not call.done(budget) or call.error is not None:
-            self._breaker.failed(call.error)
+            self._breaker.failed("read", call.error)
             logger.info("%s: recall skipped (%s)", NAME, _describe(call.error))
             return ""
-        self._breaker.succeeded()
+        self._breaker.succeeded("read")
         block = render.recalled(call.result, known=self._context)
         with self._lock:
             self._recall_key, self._recall_block = key, block
@@ -462,7 +480,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             text = self._call_tool(tool_name, args)
         except KFError as e:
             if e.retryable or e.status == 401:
-                self._breaker.failed(e)
+                self._breaker.failed("read", e)
             return json.dumps({"error": e.message or f"memory failed ({e.status})"})
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": f"memory failed ({type(e).__name__})"})
@@ -478,7 +496,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         self._settle(0.0)
         client, cid = self._client, self._cid
         # A KF known to be down is not waited for inside the model's loop.
-        if not cid or not self._breaker.allows():
+        if not cid or not self._breaker.allows("read"):
             raise KFError(400, "memory_off", "memory is not reachable right now")
         # The model never picks the collection: it is always this profile's.
         arguments = {**(args if isinstance(args, dict) else {}), "collection_id": cid}
@@ -491,7 +509,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             raise KFError(0, "timeout", f"memory did not answer in time{late}")
         if call.error is not None:
             raise call.error
-        self._breaker.succeeded()
+        self._breaker.succeeded("read")
         return call.result
 
     @_fail_open(_nothing)
@@ -549,19 +567,19 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
     def _deliver(self, turn: Turn) -> None:
         """Send one turn. It is kept on disk when KF is down, refuses the key or
         the collection, or has no collection yet, and when Hermes is stopping."""
-        if self._stop.is_set() or not self._cid or not self._breaker.allows():
+        if self._stop.is_set() or not self._cid or not self._breaker.allows("send"):
             self._spool([turn])
             return
         try:
             self._client.send_messages(self._cid, *turn)
         except KFError as e:
-            self._breaker.failed(e)
+            self._breaker.failed("send", e)
             if _keeps(e):
                 self._spool([turn])
             else:
                 logger.warning("%s: turn not stored (%s)", NAME, _describe(e))
             return
-        self._breaker.succeeded()
+        self._breaker.succeeded("send")
         self._flush_spool()
 
     def _spool_path(self) -> Path:
@@ -634,13 +652,13 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             if expired:
                 handled.add(line)
                 continue
-            if blocked or self._stop.is_set() or not self._cid or not self._breaker.allows():
+            if blocked or self._stop.is_set() or not self._cid or not self._breaker.allows("send"):
                 blocked = True
                 continue
             try:
                 self._client.send_messages(self._cid, session_id, messages)
             except KFError as e:
-                self._breaker.failed(e)
+                self._breaker.failed("send", e)
                 if _keeps(e):
                     blocked = True
                     continue

@@ -47,8 +47,9 @@ The agent answers without memory; nothing here blocks a turn for long.
 - Starting a session never waits for the network: the collection (on a first run) and the context
   block are fetched in the background. A block that arrives late is used from the next prompt build.
 - Recall has a fixed time budget on the clock (`recall_timeout_seconds`); a memory tool has 10 seconds.
-- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds, by recall, tools or
-  sends. A 429 is waited out for as long as its `Retry-After` says, up to 5 minutes.
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds. Reads (recall, the
+  context block, tools) and sends are counted apart, so one can pause while the other goes on. A 429 is
+  waited out for as long as its `Retry-After` says, up to 5 minutes.
 - A refused key or a missing collection turns memory off for the session, and turns are kept on disk
   until you fix it.
 - A `config.json` that cannot be read (say, a stray comma) turns memory off. It is never replaced with
