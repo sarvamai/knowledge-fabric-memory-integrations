@@ -41,6 +41,23 @@ The plugin reads and adds to the conversation, so it declares `conversationAcces
 
 The key can instead come from `SARVAM_KNOWLEDGE_FABRIC_API_KEY` in the Gateway's environment.
 
+Two OpenClaw settings can leave memory off without an error:
+
+- **You are not the owner on your chat platform.** Being allowed to message the agent does not make you its
+  owner. If `openclaw doctor` says "No channel command owner is configured", add your id to
+  `commands.ownerAllowFrom`, e.g. `["telegram:123456789"]`. The CLI and the local Control UI need nothing.
+- **A narrow tool profile.** `tools.profile` `minimal`, `coding` and `messaging` leave out this plugin's
+  tools, and without `memory_find` there is no memory. Add them:
+
+```json
+{
+  "tools": {
+    "profile": "coding",
+    "alsoAllow": ["memory_find", "memory_read", "memory_write", "memory_modify", "memory_delete"]
+  }
+}
+```
+
 ## Config
 
 | Key | Default | |
@@ -92,11 +109,17 @@ the owner is (`commands.ownerAllowFrom`); this plugin does not guess.
   binding): groups then share your main session and nothing tells them from a direct chat.
 - Only a turn you started counts: a heartbeat, a cron job, an event or another session's message gets no
   recall and is not stored, and the tools that change memory refuse there.
-- Once someone else has spoken in a session, nothing more of yours is put into its prompt.
+- Once someone else has spoken in a session, the plugin adds nothing more of yours to its prompt by itself.
+  On your own turns there the agent still has the memory tools, and what it looks up goes into the
+  conversation you share.
 
-**If other people can message your agent directly**, give each of them their own session (OpenClaw's
-`session.dmScope: "per-channel-peer"`). In a session you share with someone, what went into the
-conversation before they spoke stays in it, memory included.
+**If other people can message your agent directly**, set both of these:
+
+- `session.dmScope: "per-channel-peer"`, so each of them has their own session. In a session you share with
+  someone, what went into the conversation before they spoke stays in it, memory included.
+- `tools.sessions.visibility: "tree"` (or `"self"`). OpenClaw's default, `"all"`, lets a session read and
+  message every other one, so someone else's session could read yours, memory included, or send a message
+  into it.
 
 ## What is sent to KF
 
