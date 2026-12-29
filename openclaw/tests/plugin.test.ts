@@ -11,6 +11,9 @@ class FakeKF {
   calls: Call[] = [];
   collections: any[] = [];
   failMessages: number[] = [];
+  failRecalls: number[] = [];
+  page = false; // answer 200 with an HTML page
+  redirect = ""; // answer 302 to this URL
   context = '## Asha (memories call them "the user")\n- The user is vegetarian.  [01ABC]';
   memories = [{ id: "m1", type: "preference", text: "The user prefers places near Baner.", updated_at: 1798453701194 }];
 
@@ -20,6 +23,11 @@ class FakeKF {
     const call = { method: init.method ?? "GET", path, body };
     this.calls.push(call);
     const json = (status: number, data: unknown) => new Response(JSON.stringify(data), { status });
+    if (this.redirect) {
+      expect(init.redirect).toBe("manual"); // a followed redirect would carry the turn elsewhere
+      return new Response(null, { status: 302, headers: { Location: this.redirect } });
+    }
+    if (this.page) return new Response("<html>maintenance</html>", { status: 200 });
     if (path === "/mcp/memory") {
       const text = JSON.stringify({ results: [], withheld_weak_matches: 0 });
       return json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } });
@@ -29,7 +37,11 @@ class FakeKF {
       return json(201, { id: `c${this.collections.length}` });
     }
     if (path.endsWith("/context")) return json(200, { context: this.context });
-    if (path.endsWith("/recall")) return json(200, { memories: this.memories });
+    if (path.endsWith("/recall")) {
+      const status = this.failRecalls.shift();
+      if (status) return json(status, { error: { code: "unavailable", message: "unavailable" } });
+      return json(200, { memories: this.memories });
+    }
     if (path.endsWith("/messages")) {
       const status = this.failMessages.shift();
       if (status) return json(status, { error: { code: "unavailable", message: "unavailable" } });
@@ -51,7 +63,7 @@ function load(kf: FakeKF, config: Record<string, unknown> = {}) {
   const tools: Record<string, (ctx: any) => any> = {};
   const saved: any = {}; // stands in for openclaw.json
   const api = {
-    pluginConfig: { apiKey: "sk_test_key", baseUrl: "http://kf.test", userNames: ["Asha Rao", "Asha"], ...config },
+    pluginConfig: { apiKey: "sk_test_key", baseUrl: "https://kf.test", userNames: ["Asha Rao", "Asha"], ...config },
     logger: { debug() {}, info() {}, warn() {}, error() {} },
     runtime: {
       state: { resolveStateDir: () => stateDir },
@@ -206,4 +218,66 @@ test("a resent message keeps its id", () => {
   const a = lastTurn(TURN.messages, "s1", "openclaw");
   expect(lastTurn(TURN.messages, "s1", "openclaw")).toEqual(a);
   expect(lastTurn(TURN.messages, "s2", "openclaw")[0].id).not.toBe(a[0].id);
+});
+
+const ask = (hooks: Hooks, prompt: string) => hooks.before_prompt_build({ prompt, messages: [] }, OWNER);
+const recalls = () => kf.calls.filter((c) => c.path.endsWith("/recall")).length;
+
+test.each(["http://example.com/kf", "file:///etc/passwd", "not a url"])("%s is not called", async (baseUrl) => {
+  const { hooks } = load(kf, { baseUrl });
+  expect(hooks.before_prompt_build).toBeUndefined();
+  expect(kf.calls).toEqual([]);
+});
+
+test("a redirect is refused, and the turn is kept instead of looking delivered", async () => {
+  const { hooks, stateDir } = load(kf, { collectionId: "mine" });
+  kf.redirect = "https://elsewhere.test/api/v1/collections/mine/messages";
+  await hooks.agent_end(TURN, OWNER);
+  expect(kf.calls.every((c) => new URL("https://kf.test" + c.path).hostname === "kf.test")).toBe(true);
+  expect(kf.sent()).toHaveLength(1); // asked once, answered 302
+  expect(() => readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"))).toThrow(); // a 3xx is a config error, not kept
+});
+
+test("a down KF is not called again until the cooldown passes", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  const { hooks } = load(kf, { collectionId: "mine" });
+  await ask(hooks, "warm up the context");
+  kf.failRecalls = [503, 503];
+  await ask(hooks, "first question");
+  await ask(hooks, "second question");
+  const before = recalls();
+  await ask(hooks, "third question");
+  expect(recalls()).toBe(before);
+  now.mockReturnValue(1_000_000 + 31_000);
+  expect((await ask(hooks, "fourth question")).prependContext).toContain("Baner");
+  now.mockRestore();
+});
+
+test("a refused key turns recall off and keeps turns", async () => {
+  const { hooks, stateDir } = load(kf, { collectionId: "mine" });
+  await ask(hooks, "warm up the context");
+  kf.failRecalls = [401];
+  await ask(hooks, "first question");
+  const before = recalls();
+  await ask(hooks, "second question");
+  expect(recalls()).toBe(before);
+  await hooks.agent_end(TURN, OWNER);
+  expect(kf.sent()).toEqual([]);
+  expect(readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+});
+
+test("a page answered with 200 keeps the turn, and sending goes on afterwards", async () => {
+  const { hooks } = load(kf, { collectionId: "mine" });
+  kf.page = true;
+  await hooks.agent_end(TURN, OWNER);
+  kf.page = false;
+  await hooks.agent_end({ success: true, messages: [{ role: "user", content: "second", timestamp: 9 }] }, OWNER);
+  // The refused attempt, then the new turn, then the kept one resent.
+  expect(kf.sent().map((b) => b.messages[0].text)).toEqual(["I'm moving to Pune", "second", "I'm moving to Pune"]);
+});
+
+test("a query too short to search on is not recalled", async () => {
+  const { hooks } = load(kf, { collectionId: "mine" });
+  await ask(hooks, "k ");
+  expect(recalls()).toBe(0);
 });

@@ -44,14 +44,23 @@ The key can instead come from `SARVAM_KNOWLEDGE_FABRIC_API_KEY` in the Gateway's
 | Key | Default | |
 |---|---|---|
 | `apiKey` | `SARVAM_KNOWLEDGE_FABRIC_API_KEY` | KF API key |
-| `baseUrl` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL |
+| `baseUrl` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL; `https` only (plain `http` for a KF on this machine) |
 | `collectionId` | created on first use | paste an existing id to reuse a memory, e.g. from another machine |
 | `userNames` | | names you go by, full name first (set when the collection is created) |
 | `recallLimit` | `5` | memories recalled per turn |
-| `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn |
+| `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn; kept between 500 and 5000 |
 
 A collection is reused only by its id: an API key belongs to an org, so two people on one key each
 get their own. The created id is saved to the plugin's `collectionId` in your OpenClaw config.
+
+## When Knowledge Fabric is slow or down
+
+The agent answers without memory; nothing here blocks a turn for long.
+
+- Recall and the context block each have one deadline for the whole call.
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds.
+- A refused key or a missing collection turns memory off until the Gateway restarts, and turns are kept on disk.
+- Redirects are never followed.
 
 ## Who gets memory
 

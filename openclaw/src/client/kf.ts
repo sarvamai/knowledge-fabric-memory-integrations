@@ -3,6 +3,9 @@
 
 export const DEFAULT_BASE_URL = "https://api.sarvam.ai/knowledge-fabric";
 const MCP_PROTOCOL_VERSION = "2025-06-18";
+const USER_AGENT = "sarvam-knowledge-fabric-openclaw/0.1";
+const MAX_RESPONSE_BYTES = 1 << 20;
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /** A call KF refused or never answered; `status` is 0 when no answer came. */
 export class KFError extends Error {
@@ -38,6 +41,11 @@ export class KFClient {
     private readonly timeoutMs = 10_000,
   ) {
     this.baseUrl = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    // The key goes out with every call: https only, plain http for a local KF.
+    const url = URL.canParse(this.baseUrl) ? new URL(this.baseUrl) : undefined;
+    if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname)))) {
+      throw new KFError(400, "bad_base_url", "baseUrl must be an https URL");
+    }
   }
 
   async createCollection(name: string, userNames: string[], timeoutMs?: number): Promise<string> {
@@ -45,7 +53,8 @@ export class KFClient {
     if (userNames.length) memory_settings.user_names = userNames;
     const body = { type: "memory", name, memory_settings };
     const out = await this.rest("POST", "/api/v1/collections", body, timeoutMs);
-    return String(out.id);
+    if (typeof out.id !== "string" || !out.id) throw new KFError(0, "bad_response", "KF created a collection without an id");
+    return out.id;
   }
 
   async sendMessages(collectionId: string, sessionId: string, messages: Message[]): Promise<void> {
@@ -81,7 +90,7 @@ export class KFClient {
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
     };
-    const reply = JSON.parse(await this.send("POST", "/mcp/memory", body, timeoutMs, headers));
+    const reply = parse(await this.send("POST", "/mcp/memory", body, timeoutMs, headers));
     if (reply.error) throw new KFError(400, String(reply.error.code ?? "mcp_error"), String(reply.error.message ?? ""));
     const content = (reply.result?.content ?? []) as { type?: string; text?: string }[];
     const text = content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("");
@@ -91,7 +100,7 @@ export class KFClient {
 
   private async rest(method: string, route: string, body?: unknown, timeoutMs?: number): Promise<Record<string, unknown>> {
     const raw = await this.send(method, route, body, timeoutMs);
-    return raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    return raw.trim() ? parse(raw) : {};
   }
 
   private async send(
@@ -102,23 +111,58 @@ export class KFClient {
     headers: Record<string, string> = {},
   ): Promise<string> {
     let res: Response;
+    let raw: string;
     try {
       res = await fetch(this.baseUrl + route, {
         method,
-        headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json", ...headers },
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+          "User-Agent": USER_AGENT,
+          ...headers,
+        },
         body: body === undefined ? undefined : JSON.stringify(body),
+        // One deadline for the whole call, body included.
         signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
+        // Never followed: a redirected POST becomes a GET and would look delivered.
+        redirect: "manual",
       });
+      raw = await capped(res);
     } catch (err) {
-      throw new KFError(0, "unreachable", `KF did not answer: ${String(err)}`);
+      if (err instanceof KFError) throw err;
+      throw new KFError(0, "unreachable", `KF did not answer: ${err instanceof Error ? err.name : "error"}`);
     }
-    const raw = await res.text();
+    if (res.status >= 300 && res.status < 400) {
+      throw new KFError(res.status, "redirect", "KF answered a redirect; check baseUrl");
+    }
     if (!res.ok) {
       const [code, message] = errorOf(raw);
       throw new KFError(res.status, code, message);
     }
     return raw;
   }
+}
+
+/** The body as text, refused past MAX_RESPONSE_BYTES. */
+async function capped(res: Response): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of (res.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+    if (size > MAX_RESPONSE_BYTES) throw new KFError(0, "bad_response", "KF's answer was too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function parse(raw: string): Record<string, any> {
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
+  } catch {
+    // falls through
+  }
+  throw new KFError(0, "bad_response", "KF's answer was not JSON");
 }
 
 function path(collectionId: string): string {
@@ -131,6 +175,6 @@ function errorOf(raw: string): [string, string] {
     const err = JSON.parse(raw)?.error ?? {};
     return [String(err.code ?? ""), String(err.message ?? "")];
   } catch {
-    return ["", raw.slice(0, 200)];
+    return ["", ""]; // any other body is not passed on
   }
 }

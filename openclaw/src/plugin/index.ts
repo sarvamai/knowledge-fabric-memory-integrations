@@ -16,7 +16,11 @@ import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./rende
 
 export const ID = "sarvam-knowledge-fabric";
 const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
-const CONTEXT_TIMEOUT_MS = 3_000;
+const CREATE_TIMEOUT_MS = 3_000;
+const CONTEXT_TIMEOUT_MS = 1_000; // on the first turn's path, so short
+const BREAKER_FAILURES = 2;
+const BREAKER_COOLDOWN_MS = 30_000;
+const QUERY_MIN_CHARS = 3;
 const TOOL_TIMEOUT_MS = 30_000;
 const QUERY_MAX_CHARS = 2_000;
 const SPOOL_MAX = 1_000;
@@ -45,8 +49,8 @@ function readConfig(raw: Record<string, unknown> = {}): Config {
     baseUrl: String(raw.baseUrl ?? "") || DEFAULT_BASE_URL,
     collectionId: String(raw.collectionId ?? "").trim(),
     userNames: names.map((n) => String(n).trim()).filter(Boolean),
-    recallLimit: Number(raw.recallLimit) || 5,
-    recallTimeoutMs: Number(raw.recallTimeoutMs) || 1_500,
+    recallLimit: clamp(Number(raw.recallLimit) || 5, 1, 20),
+    recallTimeoutMs: clamp(Number(raw.recallTimeoutMs) || 1_500, 500, 5_000),
   };
 }
 
@@ -109,6 +113,38 @@ function withoutCollection(schema: Record<string, unknown>): Record<string, unkn
   return { ...schema, properties, required };
 }
 
+function clamp(value: number, low: number, high: number): number {
+  return Math.min(Math.max(value, low), high);
+}
+
+/** Stops calling a KF that is down: two failures in a row, then no call for 30 s
+ * and one probe. A refused key or a missing collection turns memory off until restart. */
+class Breaker {
+  private failures = 0;
+  private openUntil = 0;
+  latched = false;
+
+  constructor(private readonly onLatch: (status: number) => void) {}
+
+  allows(): boolean {
+    return !this.latched && Date.now() >= this.openUntil;
+  }
+
+  succeeded(): void {
+    this.failures = 0;
+  }
+
+  failed(err: unknown): void {
+    const status = err instanceof KFError ? err.status : 0;
+    if (status === 401 || status === 403 || status === 404) {
+      if (!this.latched) this.onLatch(status);
+      this.latched = true;
+    } else if (status === 0 || status === 429 || status >= 500) {
+      if (++this.failures >= BREAKER_FAILURES) this.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
+    }
+  }
+}
+
 export function register(api: OpenClawPluginApi): void {
   const config = readConfig(api.pluginConfig);
   const log = api.logger;
@@ -118,7 +154,14 @@ export function register(api: OpenClawPluginApi): void {
     log.warn(`${ID}: no API key (plugin config apiKey or ${API_KEY_ENV}); memory is off`);
     return;
   }
-  const kf = new KFClient(config.baseUrl, config.apiKey);
+  let kf: KFClient;
+  try {
+    kf = new KFClient(config.baseUrl, config.apiKey);
+  } catch (err) {
+    log.warn(`${ID}: ${describe(err)}; memory is off`);
+    return;
+  }
+  const breaker = new Breaker((status) => log.warn(`${ID}: KF refused the key or the collection (${status}); memory is off`));
   const stateDir = join(api.runtime.state.resolveStateDir(), ID);
   const spoolFile = join(stateDir, "unsent.jsonl");
   const contexts = new Map<string, string>();
@@ -138,7 +181,7 @@ export function register(api: OpenClawPluginApi): void {
     collection ??= (async () => {
       if (config.collectionId) return config.collectionId;
       const name = `openclaw-${randomBytes(4).toString("hex")}`;
-      const id = await kf.createCollection(name, config.userNames, CONTEXT_TIMEOUT_MS);
+      const id = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
       await api.runtime.config.mutateConfigFile({
         afterWrite: { mode: "none", reason: "memory collection id saved" },
         mutate: (draft) => {
@@ -160,12 +203,15 @@ export function register(api: OpenClawPluginApi): void {
   const contextFor = async (cid: string, sessionKey: string): Promise<string> => {
     const cached = contexts.get(sessionKey);
     if (cached !== undefined) return cached;
+    if (!breaker.allows()) return "";
     try {
       const context = await kf.context(cid, CONTEXT_TIMEOUT_MS);
+      breaker.succeeded();
       if (contexts.size >= SESSIONS_MAX) contexts.delete(contexts.keys().next().value as string);
       contexts.set(sessionKey, context);
       return context;
     } catch (err) {
+      breaker.failed(err);
       log.warn(`${ID}: context unavailable (${describe(err)})`);
       return "";
     }
@@ -179,11 +225,23 @@ export function register(api: OpenClawPluginApi): void {
     }
   };
 
-  // Resend kept turns, oldest first; stop at the first failure a retry can fix.
+  // Never throws: a full disk must not break a turn or the send chain.
+  const keep = (lines: string[]) => {
+    try {
+      writePrivate(spoolFile, lines.slice(-SPOOL_MAX).map((l) => `${l}\n`).join(""));
+    } catch (err) {
+      log.warn(`${ID}: could not write the unsent file (${err instanceof Error ? err.name : "error"})`);
+    }
+  };
+  // KF is down or refused the key: the turn is kept, not dropped.
+  const keepable = (err: unknown) => !(err instanceof KFError) || err.retryable || err.status === 401;
+
+  // Resend kept turns, oldest first; stop at the first one KF cannot take now.
   const flushSpool = async (cid: string) => {
     const lines = spoolLines();
     let done = 0;
     for (const line of lines) {
+      if (!breaker.allows()) break;
       let turn: Turn;
       try {
         turn = JSON.parse(line) as Turn;
@@ -195,26 +253,26 @@ export function register(api: OpenClawPluginApi): void {
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
-        if (err instanceof KFError && err.retryable) break;
+        breaker.failed(err);
+        if (keepable(err)) break;
         log.warn(`${ID}: dropped a kept turn (${describe(err)})`);
       }
       done++;
     }
-    if (done) writePrivate(spoolFile, spoolLines().slice(done).map((l) => `${l}\n`).join(""));
+    if (done) keep(spoolLines().slice(done));
   };
 
   const deliver = (cid: string, turn: Turn): Promise<void> => {
     sending = sending.then(async () => {
+      if (!breaker.allows()) return keep([...spoolLines(), JSON.stringify(turn)]);
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
+        breaker.succeeded();
         await flushSpool(cid);
       } catch (err) {
-        if (err instanceof KFError && err.retryable) {
-          const lines = [...spoolLines(), JSON.stringify(turn)].slice(-SPOOL_MAX);
-          writePrivate(spoolFile, lines.map((l) => `${l}\n`).join(""));
-        } else {
-          log.warn(`${ID}: turn not stored (${describe(err)})`);
-        }
+        breaker.failed(err);
+        if (keepable(err)) keep([...spoolLines(), JSON.stringify(turn)]);
+        else log.warn(`${ID}: turn not stored (${describe(err)})`);
       }
     });
     return sending;
@@ -226,14 +284,24 @@ export function register(api: OpenClawPluginApi): void {
     if (!cid) return undefined;
     const sessionKey = ctx.sessionKey ?? ctx.sessionId ?? "";
     const query = stripRecalled(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
-    const [context, memories] = await Promise.all([
-      contextFor(cid, sessionKey),
-      query
-        ? kf
-            .recall(cid, query, { k: config.recallLimit, sessionId: ctx.sessionId, timeoutMs: config.recallTimeoutMs })
-            .catch((err) => (log.debug?.(`${ID}: recall skipped (${describe(err)})`), []))
-        : [],
-    ]);
+    const recall = async () => {
+      // Too short to search on, or KF is down: no call.
+      if (query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows()) return [];
+      try {
+        const found = await kf.recall(cid, query, {
+          k: config.recallLimit,
+          sessionId: ctx.sessionId,
+          timeoutMs: config.recallTimeoutMs,
+        });
+        breaker.succeeded();
+        return found;
+      } catch (err) {
+        breaker.failed(err);
+        log.debug?.(`${ID}: recall skipped (${describe(err)})`);
+        return [];
+      }
+    };
+    const [context, memories] = await Promise.all([contextFor(cid, sessionKey), recall()]);
     try {
       ctx.assertMemoryAudienceCurrent?.();
     } catch {
