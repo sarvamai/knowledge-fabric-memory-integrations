@@ -16,9 +16,21 @@ serve = sys.modules["conftest"].serve
 
 
 def provider(home, **kwargs):
+    """An initialized provider, once its start (collection, context block) has ended."""
     p = kfp.KnowledgeFabricMemoryProvider()
     p.initialize("s1", hermes_home=str(home), **({"platform": "cli"} | kwargs))
+    if p._start is not None:
+        p._start.done(5)
     return p
+
+
+def turn(p, text, at=None):
+    return ("s1", [p._message("s1", "user", text, at or int(time.time() * 1000))])
+
+
+def ended(thread, seconds=3.0):
+    thread.join(seconds)
+    return not thread.is_alive()
 
 
 def drain(p):
@@ -160,21 +172,36 @@ def test_shutdown_keeps_turns_that_were_not_sent(home, kf, monkeypatch):
     p.sync_turn("first", "one")
     p.sync_turn("second", "two")
     time.sleep(0.1)
+    sender = p._sender
     p.shutdown()
     kept = [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()]
     release.set()
     assert kept == ["first", "second"]
+    assert ended(sender)  # not left waiting for a turn that will never come
 
 
 def test_unsent_file_is_private_and_a_bad_line_does_not_stop_sending(home, kf):
     p = provider(home)
-    p._spool([("s1", [p._message("s1", "user", "kept", 1)])])
+    p._spool([turn(p, "kept")])
     path = p._spool_path()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     path.write_text("{not json\n" + path.read_text())
     p._flush_spool()
     assert [b["messages"][0]["text"] for b in kf.sent] == ["kept"]
     assert p._spool_lines() == []
+
+
+def test_unsent_turns_expire_and_one_huge_turn_does_not_cost_the_rest(home, kf, monkeypatch):
+    p = provider(home)
+    week_ago = int((time.time() - 8 * 24 * 3600) * 1000)
+    p._spool([turn(p, "old", week_ago), turn(p, "recent")])
+    p._breaker.latched = True  # KF refuses the key: nothing can be sent, the old turn still goes
+    p._flush_spool()
+    assert [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()] == ["recent"]
+    monkeypatch.setattr(kfp, "_SPOOL_MAX_BYTES", 2000)
+    p._spool([turn(p, "x" * 1500), turn(p, "after")])
+    assert [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()] == ["recent", "after"]
 
 
 def test_two_sessions_of_a_profile_share_the_unsent_file_without_losing_turns(home, kf):
@@ -183,7 +210,7 @@ def test_two_sessions_of_a_profile_share_the_unsent_file_without_losing_turns(ho
 
     def spool(p, name):
         for i in range(20):
-            p._spool([("s", [p._message("s", "user", f"{name}{i}", i)])])
+            p._spool([turn(p, f"{name}{i}")])
 
     threads = [threading.Thread(target=spool, args=(p, n)) for p, n in ((a, "a"), (b, "b"))]
     flusher = threading.Thread(target=a._flush_spool)
@@ -228,7 +255,9 @@ def test_tools_hide_collection_id_and_always_use_the_profiles(home, kf):
     assert kf.tool_calls[0]["arguments"]["collection_id"] == p._cid
 
 
-def test_subagents_get_read_tools_only(home, kf):
+def test_subagents_get_read_tools_only_and_never_create_the_memory(home, kf):
+    assert provider(home, agent_context="subagent").get_tool_schemas() == [] and kf.collections == {}
+    provider(home)  # the person's own session creates it
     p = provider(home, agent_context="subagent")
     assert {s["name"] for s in p.get_tool_schemas()} == {"memory_find", "memory_read"}
     assert "error" in json.loads(p.handle_tool_call("memory_write", {"text": "x"}))
@@ -265,20 +294,33 @@ def test_a_redirect_is_refused_and_the_key_goes_nowhere_else(home, kf):
         server.shutdown()
 
 
-@pytest.mark.parametrize("url", ["http://example.com/kf", "file:///etc/passwd", "ftp://127.0.0.1/kf", "not a url"])
+@pytest.mark.parametrize(
+    "url",
+    ["http://example.com/kf", "file:///etc/passwd", "ftp://127.0.0.1/kf", "not a url", "https://kf.example:abc/kf"],
+)
 def test_only_https_or_a_local_kf_is_called(home, kf, url):
     kfp.save_settings(home, {"base_url": url})
     p = provider(home)
     assert p.system_prompt_block() == "" and kf.requests == []
 
 
-def test_garbage_settings_fall_back_to_defaults(home, kf):
+def test_out_of_range_settings_take_their_limits(home, kf):
     kfp.save_settings(home, {"recall_limit": "many", "recall_timeout_seconds": 150, "owner_ids": 7, "user_names": None})
     assert stat.S_IMODE(kfp.config_path(home).stat().st_mode) == 0o600
     settings = kfp.load_settings(home)
     assert (settings.recall_limit, settings.recall_timeout_seconds, settings.owner_ids) == (5, 5.0, ())
-    kfp.config_path(home).write_text("[1, 2")
-    assert kfp.load_settings(home) == kfp.Settings()
+
+
+def test_a_config_that_cannot_be_read_turns_memory_off_and_is_left_alone(home, kf):
+    # It may hold the collection id: defaults here would create a new, empty memory and save over it.
+    first = provider(home)._cid
+    path = kfp.config_path(home)
+    broken = path.read_text().rstrip()[:-1] + ",}"  # a trailing comma from editing by hand
+    path.write_text(broken)
+    p = provider(home)
+    assert p.system_prompt_block() == "" and p._cid == ""
+    p.save_config({"user_names": "Asha"}, str(home))
+    assert path.read_text() == broken and list(kf.collections) == [first]
 
 
 def test_a_bare_owner_id_does_not_match_on_any_platform(home, kf):
@@ -311,15 +353,35 @@ def test_a_down_kf_is_not_called_again_until_the_cooldown_passes(home, kf, monke
     assert "Baner" in p.prefetch("fifth question")
 
 
-def test_a_refused_key_turns_recall_off_for_the_session_and_keeps_turns(home, kf):
+def test_a_refused_key_turns_recall_off_for_the_session(home, kf):
     p = provider(home)
     p.system_prompt_block()
     kf.fail_recalls = [401]
     assert p.prefetch("first question") == ""
     assert p.prefetch("second question") == "" and len(kf.recalls) == 1
-    p.sync_turn("remember this", "ok")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_turns_wait_on_disk_while_the_key_or_the_collection_is_refused(home, kf, status):
+    # The person can fix both, so no turn is dropped: not the first, not one per later session.
+    kf.fail_messages = [status] * 4
+    p = provider(home)
+    p.sync_turn("first", "one")
+    p.sync_turn("second", "two")
     drain(p)
-    assert kf.sent == [] and len(p._spool_lines()) == 1
+    assert kf.sent == [] and len(p._spool_lines()) == 2
+    kf.fail_messages = []
+    later = provider(home)
+    drain(later)
+    assert sorted(b["messages"][0]["text"] for b in kf.sent) == ["first", "second"]
+
+
+def test_without_a_key_memory_is_off_and_nothing_is_kept(home, kf, monkeypatch):
+    kfp.save_settings(home, {"collection_id": "c1"})
+    monkeypatch.delenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY")
+    p = provider(home)
+    p.sync_turn("hello", "hi")
+    assert p.system_prompt_block() == "" and p._sender is None and p._spool_lines() == []
 
 
 def test_connections_are_reused_and_a_dropped_one_is_retried_once(home, kf):
@@ -331,8 +393,10 @@ def test_connections_are_reused_and_a_dropped_one_is_retried_once(home, kf):
     kf.close_after_reply = True
     p.prefetch("question four")  # answered, then the server drops the idle connection
     kf.close_after_reply = False
-    p._deliver(("s1", [p._message("s1", "user", "after a dropped connection", 1)]))
-    assert [m["text"] for b in kf.sent for m in b["messages"]] == ["after a dropped connection"]
+    time.sleep(0.1)
+    # A write is never sent twice, so it must not be the call that finds the dead connection.
+    assert "error" not in json.loads(p.handle_tool_call("memory_write", {"text": "likes tea"}))
+    assert len(kf.tool_calls) == 1
 
 
 def test_a_short_query_is_not_recalled(home, kf):
@@ -360,7 +424,7 @@ def test_an_https_proxy_in_the_environment_is_used(monkeypatch):
         with pytest.raises(sys.modules["hermes_kf.client"].KFError):
             client.context("c1", timeout=2)
         proxy.shutdown()
-    assert seen[0] == "CONNECT kf.example:443 HTTP/1.1"
+    assert seen[0].startswith("CONNECT kf.example:443 HTTP/1.")  # 1.0 on Python 3.11
     assert "Proxy-Authorization: Basic YXNoYTpzM2NyZXQ=" in seen
     assert not any("sk_test_key" in line for line in seen)  # the KF key stays inside the tunnel
 
@@ -378,3 +442,70 @@ def test_another_process_creating_the_collection_is_waited_for(home, kf):
     os.close(fd)
     started.join(5)
     assert kf.collections == {} and kfp.load_settings(home).collection_id == "theirs"
+
+
+def test_starting_never_waits_for_kf_and_a_first_turn_is_stored_once_the_collection_exists(tmp_path, kf, monkeypatch):
+    monkeypatch.setenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY", "sk_test_key")
+    kfp.save_settings(tmp_path, {"base_url": kf.url})
+    kf.create_delay = 0.5
+    p = kfp.KnowledgeFabricMemoryProvider()
+    started = time.time()
+    p.initialize("s1", hermes_home=str(tmp_path), platform="cli")
+    assert time.time() - started < 0.2
+    p.sync_turn("said before the collection existed", "ok")
+    drain(p)
+    assert kf.sent == [] and len(p._spool_lines()) == 1
+    p._start.done(5)
+    p.sync_turn("second", "ok")
+    drain(p)
+    assert sorted(b["messages"][0]["text"] for b in kf.sent) == ["said before the collection existed", "second"]
+
+
+def test_a_late_context_block_is_not_a_failure_and_is_used_when_it_arrives(home, kf, monkeypatch):
+    monkeypatch.setattr(kfp, "_CONTEXT_WAIT", 0.2)
+    kfp.save_settings(home, {"collection_id": provider(home)._cid, "recall_timeout_seconds": 0.5})
+    kf.context_delay = 0.6
+    p = kfp.KnowledgeFabricMemoryProvider()
+    p.initialize("s1", hermes_home=str(home), platform="cli")
+    assert "vegetarian" not in p.system_prompt_block()
+    kf.recall_delay = 1.0
+    assert p.prefetch("where should I eat?") == ""  # one slow recall on top of the late block
+    assert p._breaker.allows()  # turns are still sent, not put on disk
+    p._start.done(5)
+    assert "vegetarian" in p.system_prompt_block()
+
+
+def test_half_an_emoji_does_not_lose_the_turn(home, kf):
+    p = provider(home)
+    p.sync_turn("great \ud83d", "ok")  # a cut-off surrogate pair cannot be encoded
+    drain(p)
+    assert kf.sent[0]["messages"][0]["text"] == "great ?"
+
+
+def test_a_tool_call_does_not_wait_for_a_kf_that_is_down(home, kf):
+    p = provider(home)
+    p._breaker.failed(None)
+    p._breaker.failed(None)
+    started = time.time()
+    assert "error" in json.loads(p.handle_tool_call("memory_find", {"query": "food"}))
+    assert time.time() - started < 0.1 and kf.tool_calls == []
+
+
+def test_a_429_is_waited_out_for_as_long_as_kf_asks(home, kf, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(kfp, "_now", lambda: clock[0])
+    p = provider(home)
+    kf.fail_recalls = [429]  # Retry-After: 120
+    assert p.prefetch("first question") == ""
+    clock[0] += 60
+    assert p.prefetch("second question") == "" and len(kf.recalls) == 1
+    clock[0] += 61
+    assert "Baner" in p.prefetch("third question")
+
+
+def test_a_second_initialize_starts_clean(home, kf):
+    p = provider(home)
+    first_sender = p._sender
+    p.initialize("s2", hermes_home=str(home), platform="telegram", user_id="99", chat_id="99", chat_type="dm")
+    assert ended(first_sender) and p._sender is None  # one sender at most
+    assert p.system_prompt_block() == "" and p.get_tool_schemas() == [] and p._cid == ""  # nothing of the owner's

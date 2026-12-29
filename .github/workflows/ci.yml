@@ -32,4 +32,9 @@ jobs:
       # One step per integration; each lints and tests its own folder.
       - name: hermes
         working-directory: hermes
-        run: uv run --python 3.12 --with pytest --with ruff --no-project -- sh -c 'ruff check . && ruff format --check . && pytest -q'
+        # The oldest and the newest Python that Hermes runs on.
+        run: |
+          for py in 3.11 3.14; do
+            uv run --python "$py" --with pytest==9.2.0 --with ruff==0.17.8 --no-project -- \
+              sh -c 'ruff check . && ruff format --check . && pytest -q'
+          done

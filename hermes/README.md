@@ -44,9 +44,15 @@ people on one key each get their own.
 
 The agent answers without memory; nothing here blocks a turn for long.
 
-- Recall has a fixed time budget on the clock (`recall_timeout_seconds`).
-- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds.
-- A refused key or a missing collection turns recall off for the session, and turns are kept on disk.
+- Starting a session never waits for the network: the collection (on a first run) and the context
+  block are fetched in the background. A block that arrives late is used from the next prompt build.
+- Recall has a fixed time budget on the clock (`recall_timeout_seconds`); a memory tool has 10 seconds.
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds, by recall, tools or
+  sends. A 429 is waited out for as long as its `Retry-After` says, up to 5 minutes.
+- A refused key or a missing collection turns memory off for the session, and turns are kept on disk
+  until you fix it.
+- A `config.json` that cannot be read (say, a stray comma) turns memory off. It is never replaced with
+  defaults, since it may hold your collection id.
 - Connections are kept open and reused. Redirects are never followed. An `http://` proxy in
   `HTTPS_PROXY` is used, and `NO_PROXY` is honoured.
 
@@ -69,8 +75,10 @@ The agent answers without memory; nothing here blocks a turn for long.
 - **Memory tools** send what the model passes them (a search query, or the text of a memory to save,
   change or delete) to the same service.
 - **On disk:** turns Knowledge Fabric could not take, and turns still unsent when Hermes exits, are kept in
-  `$HERMES_HOME/sarvam-knowledge-fabric/unsent.jsonl` (readable by you only) and sent by a later turn. Your
-  settings and collection id are in `config.json` beside it.
+  `$HERMES_HOME/sarvam-knowledge-fabric/unsent.jsonl` (readable by you only) and sent by a later turn. A
+  turn still unsent after 7 days is deleted the next time the plugin runs, and the file is capped at 8 MiB.
+  If you stop using the plugin, delete that folder yourself. Your settings and collection id are in
+  `config.json` beside it.
 - **Credential:** your API key is stored by Hermes in `$HERMES_HOME/.env` and read through Hermes' secrets.
   Usage is billed to the key's organisation.
 - **Background work:** one thread per session sends turns; it stops when the session ends.
@@ -82,7 +90,7 @@ The agent answers without memory; nothing here blocks a turn for long.
 ## Development
 
 ```bash
-uv run --python 3.12 --with pytest --with ruff --no-project -- sh -c 'ruff check . && pytest -q'
+uv run --python 3.12 --with pytest==9.2.0 --with ruff==0.17.8 --no-project -- sh -c 'ruff check . && pytest -q'
 ```
 
 Tests use a fake KF server and stand-ins for the Hermes modules, so they need neither. With Hermes on

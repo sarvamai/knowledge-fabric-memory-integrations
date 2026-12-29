@@ -62,8 +62,9 @@ class FakeKF:
     """The KF routes the plugin calls, in memory, over HTTP/1.1 so connections are kept alive.
 
     Faults: ``fail_messages`` and ``fail_recalls`` answer the next calls with those
-    statuses; ``recall_delay`` slows recall; ``recall_drip`` answers it a byte at a
-    time; ``close_after_reply`` drops the connection without saying so; ``html``
+    statuses (a 429 with ``Retry-After: 120``); ``recall_delay``, ``context_delay``
+    and ``create_delay`` slow those routes; ``recall_drip`` answers recall a byte at
+    a time; ``close_after_reply`` drops the connection without saying so; ``html``
     answers 200 with a page; ``redirect_to`` answers 302."""
 
     def __init__(self) -> None:
@@ -86,6 +87,8 @@ class FakeKF:
         self.fail_messages: list[int] = []
         self.fail_recalls: list[int] = []
         self.recall_delay = 0.0
+        self.context_delay = 0.0
+        self.create_delay = 0.0
         self.recall_drip = False
         self.close_after_reply = False
         self.html = False
@@ -119,7 +122,8 @@ def serve(fake: FakeKF):
             self._send(status, json.dumps(body or {}).encode())
 
         def _error(self, status: int, code: str) -> None:
-            self._reply(status, {"error": {"code": code, "message": code, "retryable": status >= 500}})
+            body = {"error": {"code": code, "message": code, "retryable": status >= 500}}
+            self._send(status, json.dumps(body).encode(), extra=[("Retry-After", "120")] if status == 429 else ())
 
         def _route(self, method: str) -> None:
             n = int(self.headers.get("Content-Length") or 0)
@@ -142,6 +146,7 @@ def serve(fake: FakeKF):
                         {"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": text}]}},
                     )
                 if parts[:3] == ["api", "v1", "collections"] and len(parts) == 3:
+                    threading.Event().wait(fake.create_delay)
                     cid = f"c{len(fake.collections) + 1}"
                     fake.collections[cid] = {"id": cid, "type": "memory", **body}
                     return self._reply(201, {"id": cid})
@@ -156,7 +161,11 @@ def serve(fake: FakeKF):
                     fake.sent.append(body)
                     return self._reply(202, {"accepted": len(new), "duplicates": len(body["messages"]) - len(new)})
                 if route == "context":
-                    return self._reply(200, {"context": fake.context, "version": 1})
+                    delay = fake.context_delay
+            if route == "context":
+                threading.Event().wait(delay)
+                return self._reply(200, {"context": fake.context, "version": 1})
+            with fake.lock:
                 if route != "recall":
                     return self._error(404, "no_route")
                 fake.recalls.append(body)
