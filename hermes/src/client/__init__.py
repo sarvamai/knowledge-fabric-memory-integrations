@@ -2,23 +2,30 @@
 routes (create, messages, context, recall) and the memory MCP tools.
 
 Standard library only, so the plugin adds nothing to Hermes' pinned venv.
+Connections are kept alive and reused; redirects are never followed.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
-import urllib.error
+import ssl
+import threading
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_BASE_URL = "https://api.sarvam.ai/knowledge-fabric"
 MCP_PROTOCOL_VERSION = "2025-06-18"
+USER_AGENT = "sarvam-knowledge-fabric-hermes/0.1"
+MAX_RESPONSE_BYTES = 1 << 20
+_POOL_SIZE = 2
+_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+_TLS = ssl.create_default_context()  # loads the CA bundle once, not per call
 
 
 class KFError(Exception):
-    """A call KF refused or never answered. ``status`` is 0 when no answer came."""
+    """A call KF refused or never answered. ``status`` is 0 when no usable answer came."""
 
     def __init__(self, status: int, code: str, message: str) -> None:
         super().__init__(f"{status} {code}: {message}" if status else message)
@@ -48,24 +55,37 @@ class Tool:
 
 class KFClient:
     def __init__(self, base_url: str, api_key: str, timeout: float = 10.0) -> None:
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        url = urllib.parse.urlsplit((base_url or DEFAULT_BASE_URL).rstrip("/"))
+        host = url.hostname or ""
+        # The key goes out with every call: https only, plain http for a local KF.
+        if not host or not (url.scheme == "https" or (url.scheme == "http" and host in _LOOPBACK)):
+            raise KFError(400, "bad_base_url", "base_url must be an https URL")
+        self.base_url = urllib.parse.urlunsplit(url)
+        self._https = url.scheme == "https"
+        self._host, self._port, self._prefix = host, url.port, url.path
         self._api_key = api_key
         self._timeout = timeout
+        self._idle: list[http.client.HTTPConnection] = []
+        self._lock = threading.Lock()
 
     def create_collection(
         self, name: str, *, user_names: list[str] | None = None, time_zone: str = "", timeout: float | None = None
     ) -> str:
-        """Create a memory collection and return its id. ``KFError`` with
-        ``name_taken`` when the org already has a live one of that name."""
+        """Create a memory collection and return its id."""
         settings: dict[str, Any] = {"summary_enabled": True}
         if user_names:
             settings["user_names"] = user_names
         if time_zone:
             settings["time_zone"] = time_zone
         body = {"type": "memory", "name": name, "memory_settings": settings}
-        return str(self._rest("POST", "/api/v1/collections", body, timeout=timeout)["id"])
+        # Not repeated on a stale connection: a second create is a second collection.
+        cid = self._rest("POST", "/api/v1/collections", body, timeout=timeout, repeatable=False).get("id")
+        if not isinstance(cid, str) or not cid:
+            raise KFError(0, "bad_response", "KF created a collection without an id")
+        return cid
 
     def send_messages(self, collection_id: str, session_id: str, messages: list[dict[str, Any]]) -> None:
+        # Repeatable: KF stores a message id once.
         self._rest(
             "POST",
             f"/api/v1/collections/{_seg(collection_id)}/messages",
@@ -83,59 +103,124 @@ class KFClient:
         if session_id:
             body["session_id"] = session_id
         data = self._rest("POST", f"/api/v1/collections/{_seg(collection_id)}/recall", body, timeout=timeout)
+        memories = data.get("memories")
         return [
             Recalled(
-                id=str(m.get("id", "")),
+                id=str(m.get("id") or ""),
                 type=str(m.get("type") or ""),
                 text=str(m.get("text") or ""),
-                updated_at=int(m.get("updated_at") or 0),
+                updated_at=_int(m.get("updated_at")),
             )
-            for m in data.get("memories") or []
+            for m in (memories if isinstance(memories, list) else [])
+            if isinstance(m, dict)
         ]
 
-    def call_tool(self, name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+    def call_tool(
+        self, name: str, arguments: dict[str, Any], *, timeout: float | None = None, repeatable: bool = False
+    ) -> str:
         """The tool's text answer. ``KFError`` when the tool reports an error."""
-        result = self._mcp("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
-        text = "".join(c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text")
+        # KF's MCP endpoint answers 400 unless both types are accepted.
+        headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        reply = _json(self._send("POST", "/mcp/memory", body, headers, timeout, repeatable))
+        if isinstance(reply.get("error"), dict):
+            err = reply["error"]
+            raise KFError(400, str(err.get("code", "mcp_error")), str(err.get("message", "")))
+        result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+        content = result.get("content") if isinstance(result.get("content"), list) else []
+        text = "".join(str(c.get("text", "")) for c in content if isinstance(c, dict) and c.get("type") == "text")
         if result.get("isError"):
             raise KFError(400, "tool_error", text or "the memory tool failed")
         return text
 
-    def _rest(self, method: str, path: str, body: Any = None, *, timeout: float | None = None) -> dict[str, Any]:
-        raw = self._send(method, self.base_url + path, body, {}, timeout)
-        return json.loads(raw) if raw.strip() else {}
+    def _rest(
+        self, method: str, path: str, body: Any = None, *, timeout: float | None = None, repeatable: bool = True
+    ) -> dict[str, Any]:
+        raw = self._send(method, path, body, {}, timeout, repeatable)
+        return _json(raw) if raw.strip() else {}
 
-    def _mcp(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
-        headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
-        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-        reply = json.loads(self._send("POST", self.base_url + "/mcp/memory", body, headers, timeout))
-        if "error" in reply:
-            err = reply["error"]
-            raise KFError(400, str(err.get("code", "mcp_error")), str(err.get("message", "")))
-        return reply.get("result") or {}
+    def _send(
+        self, method: str, path: str, body: Any, headers: dict[str, str], timeout: float | None, repeatable: bool
+    ) -> str:
+        """One request on a kept-alive connection. A reused connection the server
+        has since closed is retried once on a new one, when the call is repeatable."""
+        payload = json.dumps(body).encode() if body is not None else None
+        h = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            **headers,
+        }
+        seconds = timeout or self._timeout
+        while True:
+            conn, reused = self._take(seconds)
+            try:
+                conn.request(method, self._prefix + path, body=payload, headers=h)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            except (OSError, http.client.HTTPException) as e:
+                conn.close()
+                if reused and repeatable and not isinstance(e, TimeoutError):
+                    continue
+                raise KFError(0, "unreachable", f"KF did not answer: {type(e).__name__}") from None
+            if len(raw) > MAX_RESPONSE_BYTES or resp.will_close:
+                conn.close()
+            else:
+                self._give(conn)
+            break
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise KFError(0, "bad_response", "KF's answer was too large")
+        if 300 <= resp.status < 400:
+            # Never followed: a redirect would carry the key to another host.
+            raise KFError(resp.status, "redirect", "KF answered a redirect; check base_url")
+        if resp.status >= 400:
+            raise KFError(resp.status, *_error_of(raw))
+        return raw.decode(errors="replace")
 
-    def _send(self, method: str, url: str, body: Any, headers: dict[str, str], timeout: float | None) -> str:
-        h = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json", **headers}
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method, headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self._timeout) as resp:
-                return resp.read().decode()
-        except urllib.error.HTTPError as e:
-            code, message = _error_of(e.read().decode(errors="replace"))
-            raise KFError(e.code, code, message) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise KFError(0, "unreachable", f"KF did not answer: {e}") from None
+    def _take(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with self._lock:
+            conn = self._idle.pop() if self._idle else None
+        if conn is not None:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            return conn, True
+        if self._https:
+            return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=_TLS), False
+        return http.client.HTTPConnection(self._host, self._port, timeout=timeout), False
+
+    def _give(self, conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            if len(self._idle) < _POOL_SIZE:
+                self._idle.append(conn)
+                return
+        conn.close()
 
 
 def _seg(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
 
-def _error_of(raw: str) -> tuple[str, str]:
-    """KF's error body is ``{"error": {"code", "message"}}``."""
+def _int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _json(raw: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise KFError(0, "bad_response", "KF's answer was not JSON")
+    return data
+
+
+def _error_of(raw: bytes) -> tuple[str, str]:
+    """KF's error body is ``{"error": {"code", "message"}}``; any other body is not passed on."""
     try:
         err = json.loads(raw).get("error") or {}
         return str(err.get("code", "")), str(err.get("message", ""))
     except (ValueError, AttributeError):
-        return "", raw[:200]
+        return "", ""

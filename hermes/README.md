@@ -32,13 +32,22 @@ people on one key each get their own.
 
 | Key | Default | |
 |---|---|---|
-| `base_url` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL |
+| `base_url` | `https://api.sarvam.ai/knowledge-fabric` | KF's URL; `https` only (plain `http` for a KF on this machine) |
 | `collection_id` | set by setup | your memory collection; paste an existing id to reuse one |
 | `user_names` | | names you go by, full name first (set when the collection is created) |
-| `owner_ids` | | messaging platforms: your ids as `platform:id`, e.g. `telegram:123456` |
+| `owner_ids` | | messaging platforms: your ids as `platform:id`, e.g. `telegram:123456`; an id without its platform is ignored |
 | `recall_limit` | `5` | memories recalled per turn |
-| `recall_timeout_seconds` | `1.5` | a slower recall is skipped for that turn |
+| `recall_timeout_seconds` | `1.5` | a slower recall is skipped for that turn; kept between 0.5 and 5 |
 | `memory_tools` | `true` | offer KF's memory tools |
+
+## When Knowledge Fabric is slow or down
+
+The agent answers without memory; nothing here blocks a turn for long.
+
+- Recall has a fixed time budget on the clock (`recall_timeout_seconds`).
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds.
+- A refused key or a missing collection turns recall off for the session, and turns are kept on disk.
+- Connections are kept open and reused. Redirects are never followed. `HTTPS_PROXY` is not used.
 
 ## Who gets memory
 
