@@ -77,7 +77,8 @@ plugins do, with these exceptions:
 
 - Incognito sessions get no memory.
 - A session OpenClaw marks as not the owner's (its `memoryAudience`, when it provides one) gets none.
-- Cron, heartbeat and subagent runs read memory but store nothing and get no write tools.
+- Cron, heartbeat and subagent runs read memory but store nothing and get no write tools. A cron or
+  heartbeat run, and OpenClaw's own `/new` prompt, get the context block but no recall: nobody asked anything.
 - A message OpenClaw marks as sent by someone other than the owner is not stored.
 
 If other people can message your agent, what they are told can draw on your memory.
@@ -85,7 +86,10 @@ If other people can message your agent, what they are told can draw on your memo
 ## What is sent to KF
 
 For each of your turns: your message and the agent's final reply, with the session id. Not tool calls
-or tool output. Turns KF could not take are kept in `<state dir>/sarvam-knowledge-fabric/unsent.jsonl`
+or tool output, not the context OpenClaw wraps around a chat-platform message (sender and conversation
+details), and not its "say nothing" replies (`NO_REPLY`, `HEARTBEAT_OK`). A memory already shown in the
+conversation is not recalled into it again, since OpenClaw sends every earlier recall block with each
+request. Turns KF could not take are kept in `<state dir>/sarvam-knowledge-fabric/unsent.jsonl`
 (readable by you only) and sent with a later turn. A turn still unsent after 7 days is deleted, and the
 file is capped at 8 MiB.
 

@@ -429,3 +429,55 @@ test("sends that work do not hide a recall that is down", async () => {
   expect(kf.sent()).toHaveLength(6); // and sends go on
   expect(() => readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"))).toThrow();
 });
+
+test("a memory an earlier turn already shows is not injected again until a compaction drops it", async () => {
+  // OpenClaw keeps each recall block in the transcript and sends it with every later request.
+  const { hooks } = load(kf, { collectionId: "mine" });
+  const first = await ask(hooks, "where should I eat tonight?");
+  expect(first.prependContext).toContain("Baner");
+  // As OpenClaw hands it to the hook: the person's text in `content`, what the model was sent beside it.
+  const sent = { modelPromptProjection: { text: `${first.prependContext}\n\nwhere should I eat tonight?` } };
+  const transcript = [{ role: "user", content: "where should I eat tonight?", __openclaw: sent }, { role: "assistant", content: "Try Baner." }];
+  kf.memories = [...kf.memories, { id: "m2", type: "fact", text: "The user has a dog called Mango.", updated_at: 0 }];
+  const second = await hooks.before_prompt_build({ prompt: "where can I walk the dog?", messages: transcript }, OWNER);
+  expect(second.prependContext).toContain("Mango");
+  expect(second.prependContext).not.toContain("Baner");
+  const compacted = await hooks.before_prompt_build({ prompt: "and for dinner?", messages: [] }, OWNER);
+  expect(compacted.prependContext).toContain("Baner");
+});
+
+const ENVELOPE = [
+  "[Wed 2026-12-30 10:44 GMT+5:30] Conversation info: ⟦openclaw:ctx⟧",
+  "```json",
+  '{"channel": "telegram", "sender_id": "42"}',
+  "```",
+  "",
+  "Sender (untrusted metadata):",
+  "```json",
+  '{"name": "Asha"}',
+  "```",
+  "",
+  "I'm moving to Pune next month",
+].join("\n");
+
+test("the context OpenClaw wraps around a chat-platform message is neither searched on nor stored", async () => {
+  const { hooks } = load(kf, { collectionId: "mine" });
+  await hooks.before_prompt_build({ prompt: ENVELOPE, messages: [] }, OWNER);
+  expect(kf.calls.find((c) => c.path.endsWith("/recall"))?.body.query).toBe("I'm moving to Pune next month");
+  await hooks.agent_end({ success: true, messages: [{ role: "user", content: ENVELOPE, timestamp: 3 }, { role: "assistant", content: "NO_REPLY", timestamp: 4 }] }, OWNER);
+  // The person's words only; OpenClaw's "say nothing" marker is not something the agent said.
+  expect(kf.sent()[0].messages.map((m: any) => [m.role, m.text])).toEqual([["user", "I'm moving to Pune next month"]]);
+});
+
+test.each([
+  ["a heartbeat", "Read HEARTBEAT.md and follow it.", { ...OWNER, trigger: "heartbeat" }],
+  ["a cron run", "Send the morning summary.", { ...OWNER, trigger: "cron" }],
+  ["OpenClaw's own /new prompt", "A new session was started via /new or /reset. Execute your Session Startup sequence now.", OWNER],
+])("%s gets the context block but no recall, and is not stored", async (_name, prompt, ctx) => {
+  const { hooks } = load(kf, { collectionId: "mine" });
+  const out = await hooks.before_prompt_build({ prompt, messages: [] }, ctx);
+  expect(out.prependSystemContext).toContain("vegetarian");
+  expect(recalls()).toBe(0);
+  await hooks.agent_end({ success: true, messages: [{ role: "user", content: prompt, timestamp: 3 }, { role: "assistant", content: "ok", timestamp: 4 }] }, ctx);
+  expect(kf.sent()).toEqual([]);
+});

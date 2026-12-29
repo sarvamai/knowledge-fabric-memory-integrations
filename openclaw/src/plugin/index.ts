@@ -12,7 +12,7 @@ import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/p
 import { isCronSessionKey, isIncognitoSessionKey, isSubagentSessionKey } from "openclaw/plugin-sdk/routing";
 import { textResult } from "openclaw/plugin-sdk/tool-results";
 import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "../client/kf.js";
-import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./render.js";
+import { earlierRecalls, isSessionStart, isSilentReply, ownWords, recalled, rules, userMemory, WRITE_TOOLS } from "./render.js";
 
 export const ID = "sarvam-knowledge-fabric";
 const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
@@ -86,20 +86,28 @@ function textOf(message: unknown): string {
     .join("\n");
 }
 
+/** A message as the model is sent it: OpenClaw keeps what a hook prepended apart from the person's text. */
+function modelText(message: unknown): string {
+  const projected = (message as { __openclaw?: { modelPromptProjection?: { text?: unknown } } } | null)?.__openclaw
+    ?.modelPromptProjection?.text;
+  return typeof projected === "string" ? projected : textOf(message);
+}
+
 /** The last user message and the agent's last reply after it, as KF messages. */
 export function lastTurn(messages: readonly unknown[], sessionId: string, source: string): Message[] {
   const role = (i: number) => (messages[i] as { role?: unknown } | null)?.role;
   let user = -1;
   for (let i = messages.length - 1; i >= 0 && user < 0; i--) {
-    if (role(i) === "user" && stripRecalled(textOf(messages[i]))) user = i;
+    if (role(i) === "user" && ownWords(textOf(messages[i]))) user = i;
   }
-  if (user < 0) return [];
+  if (user < 0 || isSessionStart(ownWords(textOf(messages[user])))) return [];
   // A message OpenClaw marks as someone else's is not the owner's to remember.
   if ((messages[user] as { __openclaw?: { senderIsOwner?: boolean } }).__openclaw?.senderIsOwner === false) return [];
   let agent = -1;
   for (let i = messages.length - 1; i > user && agent < 0; i--) {
     if (role(i) === "assistant" && textOf(messages[i]).trim()) agent = i;
   }
+  if (agent >= 0 && isSilentReply(textOf(messages[agent]))) agent = -1;
   const now = Date.now();
   const build = (i: number, kfRole: Message["role"], text: string, fallbackAt: number): Message => {
     const stamp = Number((messages[i] as { timestamp?: unknown }).timestamp);
@@ -108,7 +116,7 @@ export function lastTurn(messages: readonly unknown[], sessionId: string, source
     const id = createHash("sha256").update(`${sessionId}\0${kfRole}\0${at}\0${text}`).digest("hex").slice(0, 32);
     return { id, role: kfRole, text, occurred_at: at, metadata: { source } };
   };
-  const out = [build(user, "user", stripRecalled(textOf(messages[user])), now)];
+  const out = [build(user, "user", ownWords(textOf(messages[user])), now)];
   if (agent >= 0) out.push(build(agent, "agent", textOf(messages[agent]).trim(), now + 1));
   return out;
 }
@@ -399,10 +407,12 @@ export function register(api: OpenClawPluginApi): void {
       return { prependSystemContext: rules(tools) };
     }
     const sessionKey = ctx.sessionKey ?? ctx.sessionId ?? "";
-    const query = stripRecalled(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
+    const query = ownWords(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
+    // A heartbeat, a cron run and OpenClaw's own /new prompt are not the person asking something.
+    const asked = ctx.trigger !== "heartbeat" && ctx.trigger !== "cron" && !isCronSessionKey(ctx.sessionKey) && !isSessionStart(query);
     const recall = async () => {
-      // Too short to search on, or KF is down: no call.
-      if (query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows("read")) return [];
+      // Nothing asked, too short to search on, or KF is down: no call.
+      if (!asked || query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows("read")) return [];
       try {
         const found = await kf.recall(cid, query, {
           k: config.recallLimit,
@@ -423,7 +433,9 @@ export function register(api: OpenClawPluginApi): void {
     } catch {
       return undefined;
     }
-    const block = recalled(memories, context);
+    // A memory an earlier turn's block already shows is not shown again: it would be paid for on every later request.
+    const shown = earlierRecalls((event.messages ?? []).map(modelText));
+    const block = recalled(memories, `${context}\n${shown}`);
     return {
       prependSystemContext: [rules(tools), userMemory(context)].filter(Boolean).join("\n\n"),
       ...(block ? { prependContext: block } : {}),

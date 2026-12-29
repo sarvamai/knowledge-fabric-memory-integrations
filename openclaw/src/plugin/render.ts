@@ -119,3 +119,58 @@ function day(ms: number): string {
 function defang(text: string): string {
   return text.replaceAll("<", "&lt;");
 }
+
+// What OpenClaw itself adds to a turn, as its own code writes it.
+const INBOUND_MARKER = "⟦openclaw:ctx⟧"; // ends the header line of each context block around a chat-platform message
+const TIMESTAMP_PREFIX = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*\] */;
+const SESSION_START = "A new session was started via /new or /reset"; // the prompt OpenClaw sends for /new
+const SILENT_REPLIES = new Set(["NO_REPLY", "HEARTBEAT_OK"]);
+
+/** The person's own words in a user message: without this plugin's recall block and
+ * without the context blocks OpenClaw wraps around a chat-platform message. A block is
+ * a header line, then a ```json fence or the lines up to the next blank one. */
+export function ownWords(text: string): string {
+  const plain = stripRecalled(text).replace(TIMESTAMP_PREFIX, "");
+  if (!plain.includes(INBOUND_MARKER) && !plain.includes("(untrusted metadata)")) return plain.trim();
+  const lines = plain.split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.endsWith(INBOUND_MARKER) && !/\(untrusted metadata\):?$/.test(line)) {
+      kept.push(lines[i]);
+      continue;
+    }
+    if (line === `Context: ${INBOUND_MARKER}`) break; // channel context runs to the end
+    if (lines[i + 1]?.trim() === "```json") {
+      i += 2;
+      while (i < lines.length && lines[i].trim() !== "```") i++;
+    } else {
+      while (i + 1 < lines.length && lines[i + 1].trim() !== "") i++;
+    }
+  }
+  return kept.join("\n").trim().replace(TIMESTAMP_PREFIX, "").trim();
+}
+
+/** A turn OpenClaw wrote itself, not the person: nothing to recall for it or to remember from it. */
+export function isSessionStart(text: string): boolean {
+  return text.trimStart().startsWith(SESSION_START);
+}
+
+/** A reply that is OpenClaw's marker for "say nothing", not something the agent said. */
+export function isSilentReply(text: string): boolean {
+  return SILENT_REPLIES.has(text.trim());
+}
+
+/** The recall blocks still in the transcript. OpenClaw keeps each one with its user
+ * message and sends it again with every later request, until a compaction drops it. */
+export function earlierRecalls(texts: readonly string[]): string {
+  const blocks: string[] = [];
+  for (const text of texts) {
+    for (let start = text.indexOf(RECALLED_OPEN); start >= 0; start = text.indexOf(RECALLED_OPEN, start + 1)) {
+      const end = text.indexOf(RECALLED_CLOSE, start);
+      if (end < 0) break;
+      blocks.push(text.slice(start + RECALLED_OPEN.length, end));
+    }
+  }
+  return blocks.join("\n");
+}
