@@ -52,9 +52,10 @@ export class KFClient {
     if (!/^[\x21-\x7e]+$/.test(apiKey)) throw new KFError(400, "bad_api_key", "the API key has characters a key cannot have");
   }
 
-  async createCollection(name: string, userNames: string[], timeoutMs?: number): Promise<string> {
+  async createCollection(name: string, userNames: string[], timeZone: string, timeoutMs?: number): Promise<string> {
     const memory_settings: Record<string, unknown> = { summary_enabled: true };
     if (userNames.length) memory_settings.user_names = userNames;
+    if (timeZone) memory_settings.time_zone = timeZone;
     const body = { type: "memory", name, memory_settings };
     const out = await this.rest("POST", "/api/v1/collections", body, timeoutMs);
     if (typeof out.id !== "string" || !out.id) throw new KFError(0, "bad_response", "KF created a collection without an id");

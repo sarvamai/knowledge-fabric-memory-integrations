@@ -66,7 +66,11 @@ export function rules(tools: readonly string[]): string {
   return text;
 }
 
-/** KF's context block as a system-prompt section, or "" when it is empty. */
+const USER_MEMORY_HEADING = "## What you know about this user";
+export const USER_MEMORY_OPEN = "<user-memory>";
+const USER_MEMORY_CLOSE = "</user-memory>";
+
+/** KF's context block as a section put before a session's first message, or "" when it is empty. */
 export function userMemory(context: string): string {
   if (!context.trim()) return "";
   // No memory ids, and KF's headings moved under this section's own.
@@ -76,13 +80,13 @@ export function userMemory(context: string): string {
     .replaceAll(KF_HISTORY_HINT, ")")
     .replace(KF_HEADING, (_m, hashes: string) => "#".repeat(Math.min(hashes.length + 1, 6)) + " ");
   return [
-    "## What you know about this user",
+    USER_MEMORY_HEADING,
     "",
     "Background from past conversations with this user. It may be out of date; the current conversation wins.",
     "",
-    "<user-memory>",
+    USER_MEMORY_OPEN,
     defang(clean),
-    "</user-memory>",
+    USER_MEMORY_CLOSE,
   ].join("\n");
 }
 
@@ -100,15 +104,18 @@ export function recalled(memories: readonly Recalled[], known = ""): string {
   return lines.length ? [RECALLED_OPEN, RECALLED_NOTE, ...lines, RECALLED_CLOSE].join("\n") : "";
 }
 
-/** `text` without a recall block the host prepended to the user's message. */
-export function stripRecalled(text: string): string {
+/** `text` without the memory blocks this plugin has OpenClaw prepend to the user's message. */
+export function stripInjected(text: string): string {
   let out = text;
-  for (;;) {
-    const start = out.indexOf(RECALLED_OPEN);
-    const end = out.indexOf(RECALLED_CLOSE, start);
-    if (start < 0 || end < 0) return out.trim();
-    out = out.slice(0, start) + out.slice(end + RECALLED_CLOSE.length);
+  for (const [open, close] of [[USER_MEMORY_HEADING, USER_MEMORY_CLOSE], [RECALLED_OPEN, RECALLED_CLOSE]]) {
+    for (;;) {
+      const start = out.indexOf(open);
+      const end = out.indexOf(close, start);
+      if (start < 0 || end < 0) break;
+      out = out.slice(0, start) + out.slice(end + close.length);
+    }
   }
+  return out.trim();
 }
 
 function day(ms: number): string {
@@ -122,7 +129,19 @@ function defang(text: string): string {
 
 // What OpenClaw itself adds to a turn, as its own code writes it.
 const INBOUND_MARKER = "⟦openclaw:ctx⟧"; // ends the header line of each context block around a chat-platform message
-const TIMESTAMP_PREFIX = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*\] */;
+// "[WhatsApp +1555 Mon 2026-01-05 10:44 GMT+5:30] " or "[Mon 2026-01-05 10:44 GMT+5:30] ", as OpenClaw's own stripEnvelope reads it.
+const ENVELOPE_PREFIX = /^\[([^\]]+)\]\s*/;
+const ENVELOPE_CHANNELS = ["WebChat", "WhatsApp", "Telegram", "Signal", "Slack", "Discord", "Google Chat", "iMessage", "Teams", "Matrix", "Zalo", "Zalo Personal"];
+
+function stripEnvelope(text: string): string {
+  const header = text.match(ENVELOPE_PREFIX);
+  if (!header) return text;
+  const looksLikeOne =
+    /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\b/.test(header[1]) ||
+    /\d{4}-\d{2}-\d{2} \d{2}:\d{2}\b/.test(header[1]) ||
+    ENVELOPE_CHANNELS.some((channel) => header[1].startsWith(`${channel} `));
+  return looksLikeOne ? text.slice(header[0].length) : text;
+}
 const SESSION_START = "A new session was started via /new or /reset"; // the prompt OpenClaw sends for /new
 const SILENT_REPLIES = new Set(["NO_REPLY", "HEARTBEAT_OK"]);
 
@@ -130,7 +149,7 @@ const SILENT_REPLIES = new Set(["NO_REPLY", "HEARTBEAT_OK"]);
  * without the context blocks OpenClaw wraps around a chat-platform message. A block is
  * a header line, then a ```json fence or the lines up to the next blank one. */
 export function ownWords(text: string): string {
-  const plain = stripRecalled(text).replace(TIMESTAMP_PREFIX, "");
+  const plain = stripEnvelope(stripInjected(text));
   if (!plain.includes(INBOUND_MARKER) && !plain.includes("(untrusted metadata)")) return plain.trim();
   const lines = plain.split("\n");
   const kept: string[] = [];
@@ -148,7 +167,7 @@ export function ownWords(text: string): string {
       while (i + 1 < lines.length && lines[i + 1].trim() !== "") i++;
     }
   }
-  return kept.join("\n").trim().replace(TIMESTAMP_PREFIX, "").trim();
+  return stripEnvelope(kept.join("\n").trim()).trim();
 }
 
 /** A turn OpenClaw wrote itself, not the person: nothing to recall for it or to remember from it. */
@@ -161,15 +180,17 @@ export function isSilentReply(text: string): boolean {
   return SILENT_REPLIES.has(text.trim());
 }
 
-/** The recall blocks still in the transcript. OpenClaw keeps each one with its user
- * message and sends it again with every later request, until a compaction drops it. */
-export function earlierRecalls(texts: readonly string[]): string {
+/** What the memory blocks still in the transcript say. OpenClaw keeps each one with its
+ * user message and sends it again with every later request, until a compaction drops it. */
+export function shownBefore(texts: readonly string[]): string {
   const blocks: string[] = [];
   for (const text of texts) {
-    for (let start = text.indexOf(RECALLED_OPEN); start >= 0; start = text.indexOf(RECALLED_OPEN, start + 1)) {
-      const end = text.indexOf(RECALLED_CLOSE, start);
-      if (end < 0) break;
-      blocks.push(text.slice(start + RECALLED_OPEN.length, end));
+    for (const [open, close] of [[USER_MEMORY_OPEN, USER_MEMORY_CLOSE], [RECALLED_OPEN, RECALLED_CLOSE]]) {
+      for (let start = text.indexOf(open); start >= 0; start = text.indexOf(open, start + 1)) {
+        const end = text.indexOf(close, start);
+        if (end < 0) break;
+        blocks.push(text.slice(start + open.length, end));
+      }
     }
   }
   return blocks.join("\n");

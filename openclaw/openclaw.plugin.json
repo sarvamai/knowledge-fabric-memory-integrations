@@ -46,6 +46,11 @@
     "userNames": {
       "label": "Your names",
       "help": "The names you go by, full name first"
+    },
+    "timeZone": {
+      "label": "Your time zone",
+      "help": "An IANA name such as Asia/Kolkata; used when the memory is created",
+      "placeholder": "Asia/Kolkata"
     }
   },
   "configSchema": {
@@ -75,6 +80,9 @@
       "recallTimeoutMs": {
         "type": "integer",
         "minimum": 100
+      },
+      "timeZone": {
+        "type": "string"
       }
     }
   }

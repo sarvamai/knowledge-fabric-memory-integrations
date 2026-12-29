@@ -1,9 +1,8 @@
 // Knowledge Fabric memory for OpenClaw.
 //
 // One OpenClaw install is one person's memory: one KF memory collection.
-// Recall before each turn, the turn sent to KF after it, KF's context block
-// and memory tools, in every session except incognito ones and those OpenClaw
-// marks as not the owner's (`memoryAudience`, when it gives one).
+// KF's context block and recall before a turn, the turn sent to KF after it,
+// and KF's memory tools, only in turns OpenClaw says the owner started.
 
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -12,14 +11,14 @@ import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/p
 import { isCronSessionKey, isIncognitoSessionKey, isSubagentSessionKey } from "openclaw/plugin-sdk/routing";
 import { textResult } from "openclaw/plugin-sdk/tool-results";
 import { DEFAULT_BASE_URL, KFClient, KFError, type Message } from "../client/kf.js";
-import { earlierRecalls, isSessionStart, isSilentReply, ownWords, recalled, rules, userMemory, WRITE_TOOLS } from "./render.js";
+import { isSessionStart, isSilentReply, ownWords, recalled, rules, shownBefore, USER_MEMORY_OPEN, userMemory, WRITE_TOOLS } from "./render.js";
 
 export const ID = "sarvam-knowledge-fabric";
 const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
 const CREATE_TIMEOUT_MS = 3_000;
 const CONTEXT_TIMEOUT_MS = 3_000;
 const CONTEXT_WAIT_MS = 1_000; // how long a turn waits for the context block
-const CONTEXT_MAX_AGE_MS = 10 * 60_000; // a session can last for days: the block is fetched again after this
+const CONTEXT_MAX_AGE_MS = 10 * 60_000; // a session that starts later gets a block fetched again
 const BREAKER_FAILURES = 2;
 const BREAKER_COOLDOWN_MS = 30_000;
 const RETRY_AFTER_MAX_MS = 300_000;
@@ -29,7 +28,9 @@ const QUERY_MAX_CHARS = 2_000;
 const SPOOL_MAX_BYTES = 8 << 20;
 const SPOOL_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 const LOCK_STALE_MS = 5_000;
-const SESSIONS_MAX = 200;
+const FLUSH_MAX = 20; // kept turns resent after one turn
+const RUNS_MAX = 500;
+const READ_TOOL = "memory_find";
 
 type BundledTool = { name: string; description: string; parameters: Record<string, unknown> };
 type Audience = { kind: string; agentId?: string } | undefined;
@@ -46,6 +47,7 @@ type Config = {
   userNames: string[];
   recallLimit: number;
   recallTimeoutMs: number;
+  timeZone: string;
 };
 
 function readConfig(raw: Record<string, unknown> = {}): Config {
@@ -57,34 +59,41 @@ function readConfig(raw: Record<string, unknown> = {}): Config {
     userNames: names.map((n) => String(n).trim()).filter(Boolean),
     recallLimit: clamp(Number(raw.recallLimit) || 5, 1, 20),
     recallTimeoutMs: clamp(Number(raw.recallTimeoutMs) || 1_500, 500, 5_000),
+    timeZone: String(raw.timeZone ?? "").trim(),
   };
 }
 
-type Ctx = { memoryAudience?: Audience; agentId?: string; sessionKey?: string; trigger?: string; senderIsOwner?: boolean };
+type ToolCtx = {
+  memoryAudience?: Audience;
+  agentId?: string;
+  sessionKey?: string;
+  senderIsOwner?: boolean;
+  messageChannel?: string;
+  runId?: string;
+};
 
-// A group or channel session, by the key OpenClaw builds for one: agent:<id>:<platform>:group|channel:<peer>.
-const SHARED_SESSION = /^agent:[^:]+:[^:]+:(group|channel):/;
+/** A session of one person, as far as its key says: not a group or channel, an
+ * incognito session, a subagent's (its answer goes back to whoever started it) or a cron job's. */
+function privateSession(key = ""): boolean {
+  if (isIncognitoSessionKey(key) || isSubagentSessionKey(key) || isCronSessionKey(key)) return false;
+  return !/:(group|channel):/.test(key);
+}
 
-/** Memory may be read: the owner's own session. Never a group or channel, an incognito
- * session, a requester OpenClaw says is not the owner, or an audience that is not theirs
- * (OpenClaw often gives no audience). */
-function readable(ctx: Ctx): boolean {
-  if (isIncognitoSessionKey(ctx.sessionKey) || SHARED_SESSION.test(ctx.sessionKey ?? "")) return false;
-  if (ctx.senderIsOwner === false) return false;
-  const audience = ctx.memoryAudience;
-  if (!audience) return true;
-  return audience.kind === "owner-private" && (!ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId);
+/** `session.groupScope: "main"`, globally or on a binding, puts a group's messages into the main session. */
+function groupsShareMain(config: unknown): boolean {
+  const c = config as { session?: { groupScope?: string }; bindings?: { session?: { groupScope?: string } }[] } | undefined;
+  const bindings = Array.isArray(c?.bindings) ? c.bindings : [];
+  return c?.session?.groupScope === "main" || bindings.some((b) => b?.session?.groupScope === "main");
+}
+
+/** A turn a person started: not a cron job, heartbeat or other run of OpenClaw's own, and not another session's message. */
+function userTurn(ctx: { trigger?: string; inputProvenance?: { kind?: string } }): boolean {
+  return ctx.trigger === "user" && (ctx.inputProvenance?.kind ?? "external_user") === "external_user";
 }
 
 /** Someone other than the owner has spoken in this session, so what is put in its prompt reaches them too. */
 function othersPresent(messages: readonly unknown[]): boolean {
   return messages.some((m) => (m as { __openclaw?: { senderIsOwner?: boolean } } | null)?.__openclaw?.senderIsOwner === false);
-}
-
-/** Memory may be written: a person's own turn, not a cron, heartbeat or subagent run. */
-function writable(ctx: Ctx): boolean {
-  if (!readable(ctx) || ctx.trigger === "cron" || ctx.trigger === "heartbeat") return false;
-  return !isCronSessionKey(ctx.sessionKey) && !isSubagentSessionKey(ctx.sessionKey);
 }
 
 function textOf(message: unknown): string {
@@ -104,12 +113,14 @@ function modelText(message: unknown): string {
   return typeof projected === "string" ? projected : textOf(message);
 }
 
-/** The last user message and the agent's last reply after it, as KF messages. */
-export function lastTurn(messages: readonly unknown[], sessionId: string, source: string): Message[] {
+/** The person's last message and the agent's last reply after it, as KF messages. */
+export function lastTurn(messages: readonly unknown[], sessionId: string, metadata: Record<string, string>): Message[] {
   const role = (i: number) => (messages[i] as { role?: unknown } | null)?.role;
+  // OpenClaw writes user messages of its own ("continue from the transcript", another session's report).
+  const theirs = (i: number) => ((messages[i] as { provenance?: { kind?: string } }).provenance?.kind ?? "external_user") === "external_user";
   let user = -1;
   for (let i = messages.length - 1; i >= 0 && user < 0; i--) {
-    if (role(i) === "user" && ownWords(textOf(messages[i]))) user = i;
+    if (role(i) === "user" && theirs(i) && ownWords(textOf(messages[i]))) user = i;
   }
   if (user < 0 || isSessionStart(ownWords(textOf(messages[user])))) return [];
   // A message OpenClaw marks as someone else's is not the owner's to remember.
@@ -125,7 +136,7 @@ export function lastTurn(messages: readonly unknown[], sessionId: string, source
     const at = Number.isFinite(stamp) && stamp > 0 ? stamp : fallbackAt;
     // The same id on a resend, so KF stores the message once.
     const id = createHash("sha256").update(`${sessionId}\0${kfRole}\0${at}\0${text}`).digest("hex").slice(0, 32);
-    return { id, role: kfRole, text, occurred_at: at, metadata: { source } };
+    return { id, role: kfRole, text, occurred_at: at, metadata };
   };
   const out = [build(user, "user", ownWords(textOf(messages[user])), now)];
   if (agent >= 0) out.push(build(agent, "agent", textOf(messages[agent]).trim(), now + 1));
@@ -192,8 +203,14 @@ function savedCollectionId(config: unknown): string {
 export function register(api: OpenClawPluginApi): void {
   const config = readConfig(api.pluginConfig);
   const log = api.logger;
-  // Claim the memory slot; recall and capture run from the hooks below.
-  api.registerMemoryCapability({});
+  // Claim the memory slot. OpenClaw builds the rules into the system prompt with the
+  // turn's real tool list: without the memory tools (not the owner) there are none.
+  api.registerMemoryCapability({
+    promptBuilder: ({ availableTools }) => {
+      const tools = TOOLS.map((t) => t.name).filter((name) => availableTools.has(name));
+      return tools.includes(READ_TOOL) ? rules(tools).split("\n") : [];
+    },
+  });
   if (!config.apiKey) {
     log.warn(`${ID}: no API key (plugin config apiKey or ${API_KEY_ENV}); memory is off`);
     return;
@@ -206,13 +223,27 @@ export function register(api: OpenClawPluginApi): void {
     return;
   }
   const breaker = new Breaker((message) => log.warn(`${ID}: ${message}`));
-  const stateDir = join(api.runtime.state.resolveStateDir(), ID);
-  const spoolFile = join(stateDir, "unsent.jsonl");
-  const contexts = new Map<string, { text: string; at: number }>();
-  const fetching = new Map<string, Promise<void>>();
+  let timeZone = config.timeZone;
+  try {
+    if (timeZone) new Intl.DateTimeFormat("en", { timeZone });
+  } catch {
+    // KF refuses a collection whose zone it does not know.
+    log.warn(`${ID}: timeZone is not an IANA time zone name; left out`);
+    timeZone = "";
+  }
+  // Asked for on first use: OpenClaw also loads a plugin where it has no runtime (its CLI help).
+  let dir = "";
+  const stateDir = () => (dir ||= join(api.runtime.state.resolveStateDir(), ID));
+  const spoolFile = () => join(stateDir(), "unsent.jsonl");
+  // Turns OpenClaw let read memory, by run: the owner's own. Only these are stored and may change memory.
+  const ownerRuns = new Set<string>();
+  const pending = new Set<Turn>(); // taken from a turn, neither sent nor kept yet
+  let context: { text: string; at: number } | undefined; // one block for the collection, whatever the session
+  let fetching: Promise<void> | undefined;
   let created = config.collectionId; // "" until a first run has made the collection
   let collection: Promise<string> | undefined;
   let sending: Promise<void> = Promise.resolve();
+  let stopped = false;
 
   // Whole or not at all, and readable by the owner only.
   const writePrivate = (file: string, text: string) => {
@@ -239,7 +270,7 @@ export function register(api: OpenClawPluginApi): void {
       const name = `openclaw-${randomBytes(4).toString("hex")}`;
       // Kept from here on, saved or not: a config that cannot be written must not mean a new collection every turn.
       try {
-        created = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
+        created = await kf.createCollection(name, config.userNames, timeZone, CREATE_TIMEOUT_MS);
         breaker.succeeded("send");
       } catch (err) {
         breaker.failed("send", err);
@@ -272,37 +303,35 @@ export function register(api: OpenClawPluginApi): void {
     return collection;
   };
 
-  // The session's context block. A turn waits at most CONTEXT_WAIT_MS for the
-  // first one; a slower answer is not a failure of KF's and is used from the next
-  // turn, as is a block fetched again because the cached one is old.
-  const contextFor = async (cid: string, sessionKey: string): Promise<string> => {
-    const cached = contexts.get(sessionKey);
-    const fresh = cached !== undefined && Date.now() - cached.at < CONTEXT_MAX_AGE_MS;
-    if (!fresh && !fetching.has(sessionKey) && breaker.allows("read")) {
-      const fetched = kf.context(cid, CONTEXT_TIMEOUT_MS).then(
-        (text) => {
-          breaker.succeeded("read");
-          contexts.delete(sessionKey);
-          if (contexts.size >= SESSIONS_MAX) contexts.delete(contexts.keys().next().value as string);
-          contexts.set(sessionKey, { text, at: Date.now() });
-        },
-        (err) => {
-          breaker.failed("read", err);
-          log.warn(`${ID}: context unavailable (${describe(err)})`);
-        },
-      );
-      fetching.set(sessionKey, fetched.finally(() => fetching.delete(sessionKey)));
+  // KF's context block, fetched at most every CONTEXT_MAX_AGE_MS for all sessions
+  // together. A turn waits at most CONTEXT_WAIT_MS for it; a slower answer is not
+  // a failure of KF's, and the session's next turn uses it.
+  const contextBlock = async (cid: string): Promise<string> => {
+    const fresh = context !== undefined && Date.now() - context.at < CONTEXT_MAX_AGE_MS;
+    if (!fresh && !fetching && breaker.allows("read")) {
+      fetching = kf
+        .context(cid, CONTEXT_TIMEOUT_MS)
+        .then(
+          (text) => {
+            breaker.succeeded("read");
+            context = { text, at: Date.now() };
+          },
+          (err) => {
+            breaker.failed("read", err);
+            log.warn(`${ID}: context unavailable (${describe(err)})`);
+          },
+        )
+        .finally(() => (fetching = undefined));
     }
-    const pending = fetching.get(sessionKey);
-    if (!cached && pending) {
-      await Promise.race([pending, new Promise((done) => setTimeout(done, CONTEXT_WAIT_MS).unref())]);
+    if (!fresh && fetching) {
+      await Promise.race([fetching, new Promise((done) => setTimeout(done, CONTEXT_WAIT_MS).unref())]);
     }
-    return contexts.get(sessionKey)?.text ?? "";
+    return context?.text ?? "";
   };
 
   const spoolLines = (): string[] => {
     try {
-      return readFileSync(spoolFile, "utf8").split("\n").filter((l) => l.trim());
+      return readFileSync(spoolFile(), "utf8").split("\n").filter((l) => l.trim());
     } catch {
       return [];
     }
@@ -311,10 +340,11 @@ export function register(api: OpenClawPluginApi): void {
   // One writer of the unsent file at a time, across processes: a Gateway and a
   // one-shot run share it. A second of waiting at most; a turn is never held up for longer.
   const locked = async (write: () => void): Promise<void> => {
-    const lock = `${spoolFile}.lock`;
+    let lock = "";
     let held = false;
     try {
-      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      lock = `${spoolFile()}.lock`;
+      mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
       for (let tries = 0; tries < 100 && !held; tries++) {
         try {
           closeSync(openSync(lock, "wx", 0o600));
@@ -348,23 +378,23 @@ export function register(api: OpenClawPluginApi): void {
       size += bytes;
       kept.push(line);
     }
-    writePrivate(spoolFile, kept.reverse().map((l) => `${l}\n`).join(""));
+    writePrivate(spoolFile(), kept.reverse().map((l) => `${l}\n`).join(""));
   };
 
-  const keep = (turn: Turn) =>
+  const keep = (turns: Turn[]) =>
     locked(() => {
-      const kept: Kept = { ...turn, keptAt: Date.now() };
-      appendFileSync(spoolFile, `${JSON.stringify(kept)}\n`, { mode: 0o600 });
-      if (statSync(spoolFile).size > SPOOL_MAX_BYTES) rewrite((lines) => lines);
+      const lines = turns.map((turn) => `${JSON.stringify({ ...turn, keptAt: Date.now() } satisfies Kept)}\n`);
+      appendFileSync(spoolFile(), lines.join(""), { mode: 0o600 });
+      if (statSync(spoolFile()).size > SPOOL_MAX_BYTES) rewrite((all) => all);
     });
   // KF is down, or refuses the key or the collection (which the person can fix): the turn is kept.
   const keepable = (err: unknown) => !(err instanceof KFError) || err.retryable || [401, 403, 404].includes(err.status);
 
-  // Resend kept turns, oldest first, until KF cannot take one now. Turns kept
-  // for more than a week are dropped, sent or not.
+  // Resend kept turns, oldest first: at most FLUSH_MAX after one turn, fewer when
+  // KF cannot take one now. Turns kept for more than a week are dropped, sent or not.
   const flushSpool = async (cid: string) => {
     const handled = new Set<string>();
-    let blocked = false;
+    let sent = 0;
     for (const line of spoolLines()) {
       let turn: Kept;
       try {
@@ -378,18 +408,13 @@ export function register(api: OpenClawPluginApi): void {
         handled.add(line);
         continue;
       }
-      if (blocked || !breaker.allows("send")) {
-        blocked = true;
-        continue;
-      }
+      if (stopped || sent >= FLUSH_MAX || !breaker.allows("send")) break;
+      sent++;
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
         breaker.failed("send", err);
-        if (keepable(err)) {
-          blocked = true;
-          continue;
-        }
+        if (keepable(err)) break;
         log.warn(`${ID}: dropped a kept turn (${describe(err)})`);
       }
       handled.add(line);
@@ -398,106 +423,133 @@ export function register(api: OpenClawPluginApi): void {
     if (handled.size) await locked(() => rewrite((lines) => lines.filter((l) => !handled.has(l))));
   };
 
+  // Sends go one at a time. The returned promise is the turn's own send; the
+  // kept turns resent after it are not waited for by the turn.
   const deliver = (cid: string, turn: Turn): Promise<void> => {
-    sending = sending.then(async () => {
+    pending.add(turn);
+    // Not kept twice: a Gateway that stops keeps what is pending itself.
+    const kept = () => (pending.delete(turn) ? keep([turn]) : undefined);
+    const own = sending.then(async () => {
+      if (!pending.has(turn)) return false;
       // No collection yet (KF was down on a first run): kept, and sent once there is one.
-      if (!cid || !breaker.allows("send")) return keep(turn);
+      if (!cid || !breaker.allows("send")) {
+        await kept();
+        return false;
+      }
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
         breaker.failed("send", err);
-        if (keepable(err)) await keep(turn);
-        else log.warn(`${ID}: turn not stored (${describe(err)})`);
-        return;
+        if (keepable(err)) await kept();
+        else if (pending.delete(turn)) log.warn(`${ID}: turn not stored (${describe(err)})`);
+        return false;
       }
+      pending.delete(turn);
       breaker.succeeded("send");
-      await flushSpool(cid);
+      return true;
     });
-    return sending;
+    sending = own.then((ok) => (ok ? flushSpool(cid) : undefined)).catch(() => undefined);
+    return own.then(() => undefined);
   };
 
-  api.on("before_prompt_build", async (event, ctx) => {
-    if (!readable(ctx) || othersPresent(event.messages ?? [])) return undefined;
-    const tools = TOOLS.map((t) => t.name).filter((name) => ctx.toolNames?.includes(name));
-    const cid = created;
-    if (!cid) {
-      // A first run: the collection is made off the turn's path, and it has nothing to recall yet.
-      void collectionId();
-      return { prependSystemContext: rules(tools) };
-    }
-    const sessionKey = ctx.sessionKey ?? ctx.sessionId ?? "";
-    const query = ownWords(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
-    // A heartbeat, a cron run and OpenClaw's own /new prompt are not the person asking something.
-    const asked = ctx.trigger !== "heartbeat" && ctx.trigger !== "cron" && !isCronSessionKey(ctx.sessionKey) && !isSessionStart(query);
-    const recall = async () => {
-      // Nothing asked, too short to search on, or KF is down: no call.
-      if (!asked || query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows("read")) return [];
-      try {
-        const found = await kf.recall(cid, query, {
-          k: config.recallLimit,
-          sessionId: ctx.sessionId,
-          timeoutMs: config.recallTimeoutMs,
-        });
-        breaker.succeeded("read");
-        return found;
-      } catch (err) {
-        breaker.failed("read", err);
-        log.debug?.(`${ID}: recall skipped (${describe(err)})`);
-        return [];
+  // Recall and the context block, for a turn whose final tool list has the memory
+  // tools: `offered` below is then true, so OpenClaw says the owner is asking.
+  api.on(
+    "before_prompt_build",
+    async (event, ctx) => {
+      const messages = event.messages ?? [];
+      if (!ctx.toolAuthority?.allows(READ_TOOL) || !userTurn(ctx) || othersPresent(messages)) return undefined;
+      if (ctx.runId) {
+        if (ownerRuns.size >= RUNS_MAX) ownerRuns.delete(ownerRuns.values().next().value as string);
+        ownerRuns.add(ctx.runId);
       }
-    };
-    const [context, memories] = await Promise.all([contextFor(cid, sessionKey), recall()]);
-    try {
-      ctx.assertMemoryAudienceCurrent?.();
-    } catch {
-      return undefined;
-    }
-    // A memory an earlier turn's block already shows is not shown again: it would be paid for on every later request.
-    const shown = earlierRecalls((event.messages ?? []).map(modelText));
-    const block = recalled(memories, `${context}\n${shown}`);
-    return {
-      prependSystemContext: [rules(tools), userMemory(context)].filter(Boolean).join("\n\n"),
-      ...(block ? { prependContext: block } : {}),
-    };
-  });
+      const cid = created;
+      if (!cid) {
+        // A first run: the collection is made off the turn's path, and it has nothing to recall yet.
+        void collectionId();
+        return undefined;
+      }
+      const query = ownWords(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
+      // OpenClaw keeps what a hook prepends with its user message and sends it again with
+      // every later request, until a compaction drops it: the context block goes in once.
+      const sent = messages.map(modelText);
+      const recall = async () => {
+        // OpenClaw's own /new prompt, too short to search on, or KF is down: no call.
+        if (isSessionStart(query) || query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows("read")) return [];
+        try {
+          const found = await kf.recall(cid, query, {
+            k: config.recallLimit,
+            sessionId: ctx.sessionId,
+            timeoutMs: config.recallTimeoutMs,
+          });
+          breaker.succeeded("read");
+          return found;
+        } catch (err) {
+          breaker.failed("read", err);
+          log.debug?.(`${ID}: recall skipped (${describe(err)})`);
+          return [];
+        }
+      };
+      const hasContext = sent.some((text) => text.includes(USER_MEMORY_OPEN));
+      const [block, memories] = await Promise.all([hasContext ? "" : contextBlock(cid), recall()]);
+      try {
+        ctx.toolAuthority.assertActive();
+      } catch {
+        return undefined;
+      }
+      // A memory the conversation already shows is not shown again: it would be paid for on every later request.
+      const text = [userMemory(block), recalled(memories, `${block}\n${shownBefore(sent)}`)].filter(Boolean).join("\n\n");
+      return text ? { prependContext: text } : undefined;
+    },
+    { requiresToolAuthority: true },
+  );
 
   api.on("agent_end", async (event, ctx) => {
-    if (!event.success || !writable(ctx)) return;
+    // Only a turn the hook above let read memory is stored.
+    if (!ctx.runId || !ownerRuns.delete(ctx.runId) || !event.success) return;
     const sessionId = ctx.sessionId ?? ctx.sessionKey;
     if (!sessionId) return;
-    const messages = lastTurn(event.messages ?? [], sessionId, "openclaw");
+    const platform = ctx.channel ?? ctx.messageProvider;
+    const messages = lastTurn(event.messages ?? [], sessionId, { source: "openclaw", ...(platform ? { platform } : {}) });
     if (!messages.length) return;
-    const cid = await collectionId();
-    try {
-      ctx.assertMemoryAudienceCurrent?.();
-    } catch {
-      return;
-    }
-    await deliver(cid, { sessionId, messages });
+    await deliver(await collectionId(), { sessionId, messages });
   });
 
-  api.on("session_end", (event, ctx) => {
-    for (const key of [ctx.sessionKey, event.sessionKey, ctx.sessionId, event.sessionId]) {
-      if (key) contexts.delete(key);
-    }
+  // What is not yet known to be sent is kept, and sent after the next start. A
+  // send that was under way may still arrive: KF stores a message once, by its id.
+  api.on("gateway_stop", async () => {
+    stopped = true;
+    const turns = [...pending];
+    pending.clear();
+    if (turns.length) await keep(turns);
   });
+
+  /** A memory tool is offered only when OpenClaw says the requester is the owner, in a session of theirs alone. */
+  const offered = (ctx: ToolCtx): boolean => {
+    if (ctx.senderIsOwner !== true || !privateSession(ctx.sessionKey)) return false;
+    // Nothing tells a group from a direct chat once groups share the main session.
+    if (ctx.messageChannel && ctx.messageChannel !== "webchat" && groupsShareMain(api.runtime.config.current?.())) return false;
+    const audience = ctx.memoryAudience;
+    return !audience || (audience.kind === "owner-private" && (!ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId));
+  };
 
   for (const tool of TOOLS) {
     const writes = (WRITE_TOOLS as readonly string[]).includes(tool.name);
     api.registerTool(
       (ctx) => {
-        if (!(writes ? writable(ctx) : readable(ctx))) return null;
+        if (!offered(ctx)) return null;
         return {
           name: tool.name,
           label: tool.name,
           description: tool.description,
           parameters: withoutCollection(tool.parameters),
           async execute(_toolCallId: string, params: Record<string, unknown>) {
+            const refuse = (error: string) => textResult(JSON.stringify({ error }), {});
+            // A cron job or heartbeat in the owner's session can read memory, never change it.
+            if (writes && !(ctx.runId && ownerRuns.has(ctx.runId))) return refuse("memory can be changed only in a turn the user started");
             const cid = await collectionId();
             // A KF known to be down is not waited for inside the model's loop.
-            if (!cid || !breaker.allows("read")) {
-              return textResult(JSON.stringify({ error: "memory is not reachable right now" }), {});
-            }
+            if (!cid || !breaker.allows("read")) return refuse("memory is not reachable right now");
             ctx.assertMemoryAudienceCurrent?.();
             if (writes) ctx.assertInvocationCurrent?.();
             try {
@@ -507,7 +559,7 @@ export function register(api: OpenClawPluginApi): void {
               return textResult(text, {});
             } catch (err) {
               if (err instanceof KFError && (err.retryable || err.status === 401)) breaker.failed("read", err);
-              return textResult(JSON.stringify({ error: err instanceof KFError ? err.message : "memory failed" }), {});
+              return refuse(err instanceof KFError ? err.message : "memory failed");
             }
           },
         };
