@@ -481,3 +481,38 @@ test.each([
   await hooks.agent_end({ success: true, messages: [{ role: "user", content: prompt, timestamp: 3 }, { role: "assistant", content: "ok", timestamp: 4 }] }, ctx);
   expect(kf.sent()).toEqual([]);
 });
+
+test.each(["agent:main:discord:group:777", "agent:main:slack:channel:c123"])("a group or channel session (%s) gets no memory at all", async (sessionKey) => {
+  // The owner's memory must not reach whoever else is in the room, and OpenClaw gave no audience in any run.
+  const { hooks, tools } = load(kf, { collectionId: "mine" });
+  const ctx = { ...OWNER, memoryAudience: undefined, sessionKey };
+  expect(await hooks.before_prompt_build({ prompt: "what's their cat called?", messages: [] }, ctx)).toBeUndefined();
+  expect(tools.memory_find(ctx)).toBeNull();
+  await hooks.agent_end(TURN, ctx);
+  expect(kf.calls).toEqual([]);
+});
+
+test("once someone other than the owner has spoken in a session, nothing of the owner's goes into its prompt", async () => {
+  const { hooks, tools } = load(kf, { collectionId: "mine" });
+  const ctx = { ...OWNER, memoryAudience: undefined };
+  const messages = [{ role: "user", content: "hi, I'm Ravi", __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Hello Ravi." }];
+  expect(await hooks.before_prompt_build({ prompt: "what's their cat called?", messages }, ctx)).toBeUndefined();
+  expect(kf.calls).toEqual([]);
+  expect(tools.memory_find({ ...ctx, senderIsOwner: false })).toBeNull(); // the tool call is told who asked
+  expect(tools.memory_find({ ...ctx, senderIsOwner: true })).not.toBeNull();
+});
+
+test.each([
+  [503, 2],
+  [401, 1],
+])("a collection that cannot be made (%i) is not asked for on every turn", async (status, attempts) => {
+  kf.failCreates = Array(6).fill(status);
+  const { hooks, stateDir } = load(kf);
+  for (let i = 0; i < 5; i++) {
+    await ask(hooks, `question number ${i}`);
+    await hooks.agent_end({ success: true, messages: [{ role: "user", content: `turn ${i}`, timestamp: 9 }] }, OWNER);
+  }
+  expect(kf.calls.filter((c) => c.path === "/api/v1/collections")).toHaveLength(attempts);
+  // Every turn is still kept for when there is a collection.
+  expect(readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"), "utf8").trim().split("\n")).toHaveLength(5);
+});

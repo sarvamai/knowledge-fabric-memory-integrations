@@ -60,14 +60,25 @@ function readConfig(raw: Record<string, unknown> = {}): Config {
   };
 }
 
-type Ctx = { memoryAudience?: Audience; agentId?: string; sessionKey?: string; trigger?: string };
+type Ctx = { memoryAudience?: Audience; agentId?: string; sessionKey?: string; trigger?: string; senderIsOwner?: boolean };
 
-/** Memory may be read. OpenClaw often gives no audience; when it does, only the owner's counts. */
+// A group or channel session, by the key OpenClaw builds for one: agent:<id>:<platform>:group|channel:<peer>.
+const SHARED_SESSION = /^agent:[^:]+:[^:]+:(group|channel):/;
+
+/** Memory may be read: the owner's own session. Never a group or channel, an incognito
+ * session, a requester OpenClaw says is not the owner, or an audience that is not theirs
+ * (OpenClaw often gives no audience). */
 function readable(ctx: Ctx): boolean {
-  if (isIncognitoSessionKey(ctx.sessionKey)) return false;
+  if (isIncognitoSessionKey(ctx.sessionKey) || SHARED_SESSION.test(ctx.sessionKey ?? "")) return false;
+  if (ctx.senderIsOwner === false) return false;
   const audience = ctx.memoryAudience;
   if (!audience) return true;
   return audience.kind === "owner-private" && (!ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId);
+}
+
+/** Someone other than the owner has spoken in this session, so what is put in its prompt reaches them too. */
+function othersPresent(messages: readonly unknown[]): boolean {
+  return messages.some((m) => (m as { __openclaw?: { senderIsOwner?: boolean } } | null)?.__openclaw?.senderIsOwner === false);
 }
 
 /** Memory may be written: a person's own turn, not a cron, heartbeat or subagent run. */
@@ -219,13 +230,21 @@ export function register(api: OpenClawPluginApi): void {
   // config: the state dir does not outlive a one-shot run. An existing collection
   // is reused only by its id: an API key names an org, not a person.
   const collectionId = (): Promise<string> => {
+    // A KF that is down or refuses the key is not asked again on every turn.
+    if (!created && !collection && !breaker.allows("send")) return Promise.resolve("");
     collection ??= (async () => {
       // Another process (a one-shot run beside the Gateway) may have made it since this one started.
       created ||= savedCollectionId(api.runtime.config.current?.());
       if (created) return created;
       const name = `openclaw-${randomBytes(4).toString("hex")}`;
       // Kept from here on, saved or not: a config that cannot be written must not mean a new collection every turn.
-      created = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
+      try {
+        created = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
+        breaker.succeeded("send");
+      } catch (err) {
+        breaker.failed("send", err);
+        throw err;
+      }
       log.info(`${ID}: created memory collection ${created}`);
       try {
         await api.runtime.config.mutateConfigFile({
@@ -398,7 +417,7 @@ export function register(api: OpenClawPluginApi): void {
   };
 
   api.on("before_prompt_build", async (event, ctx) => {
-    if (!readable(ctx)) return undefined;
+    if (!readable(ctx) || othersPresent(event.messages ?? [])) return undefined;
     const tools = TOOLS.map((t) => t.name).filter((name) => ctx.toolNames?.includes(name));
     const cid = created;
     if (!cid) {

@@ -72,16 +72,25 @@ The agent answers without memory; nothing here blocks a turn for long.
 
 ## Who gets memory
 
-Every session of this OpenClaw install reads and writes the one memory, as other OpenClaw memory
-plugins do, with these exceptions:
+One memory per OpenClaw install, for its owner. The owner's own sessions read and write it:
 
-- Incognito sessions get no memory.
-- A session OpenClaw marks as not the owner's (its `memoryAudience`, when it provides one) gets none.
+- A group or channel session gets no memory at all: nothing read, nothing stored, no tools.
+- Once someone other than the owner has spoken in a session, nothing of the owner's goes into its prompt.
+- A memory tool is not offered when OpenClaw says the requester is not the owner.
+- A message OpenClaw marks as sent by someone else is not stored.
+- Incognito sessions get no memory, and neither does a session OpenClaw marks as not the owner's
+  (its `memoryAudience`, when it provides one).
 - Cron, heartbeat and subagent runs read memory but store nothing and get no write tools. A cron or
   heartbeat run, and OpenClaw's own `/new` prompt, get the context block but no recall: nobody asked anything.
-- A message OpenClaw marks as sent by someone other than the owner is not stored.
 
-If other people can message your agent, what they are told can draw on your memory.
+**If other people can message your agent directly**, give each of them their own session (OpenClaw's
+`session.dmScope: "per-channel-peer"`). Two cases are not covered:
+
+- OpenClaw does not tell a plugin who sent the message a prompt is being built for, only who sent the
+  earlier ones. So someone else's first message in a direct session can still be answered with your memory
+  in the prompt.
+- In a session you share with someone, memory that went into the prompt before they spoke stays in the
+  transcript.
 
 ## What is sent to KF
 
