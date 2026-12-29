@@ -10,6 +10,7 @@ without memory and nothing here raises into Hermes.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -26,6 +27,11 @@ from pathlib import Path
 from typing import Any
 
 from hermes_sdk.memory import MemoryProvider, spawn_context_thread
+
+try:
+    import fcntl
+except ImportError:  # Windows: one process at a time is all the lock can promise
+    fcntl = None  # type: ignore[assignment]
 
 from ..client import DEFAULT_BASE_URL, KFClient, KFError, Tool
 from . import render
@@ -116,8 +122,8 @@ def collection_name(hermes_home: str | Path) -> str:
 
 def ensure_collection(client: KFClient, hermes_home: str | Path, *, timeout: float | None = None) -> str:
     """The configured collection id, else a new collection, saved for next time.
-    One at a time per profile, so two sessions starting together make one."""
-    with _path_lock(Path(hermes_home) / NAME / "collection"):
+    One at a time per profile, across processes too, so two sessions starting together make one."""
+    with _file_lock(Path(hermes_home) / NAME / "collection.lock"):
         settings = load_settings(hermes_home)
         if settings.collection_id:
             return settings.collection_id
@@ -602,6 +608,20 @@ def _path_lock(path: Path) -> threading.Lock:
     """One lock per file for the whole process: sessions of a profile share its files."""
     with _locks_guard:
         return _locks.setdefault(os.path.realpath(path), threading.Lock())
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Held by one session at a time, in this process and in any other on the machine."""
+    with _path_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing releases the lock
 
 
 def _write_private(path: Path, text: str) -> None:

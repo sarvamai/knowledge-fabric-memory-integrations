@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import socketserver
 import stat
 import sys
 import threading
@@ -336,3 +338,43 @@ def test_connections_are_reused_and_a_dropped_one_is_retried_once(home, kf):
 def test_a_short_query_is_not_recalled(home, kf):
     p = provider(home)
     assert p.prefetch("k ") == "" and all(r["query"] != "k " for r in kf.recalls)
+
+
+def test_an_https_proxy_in_the_environment_is_used(monkeypatch):
+    # The first client (urllib) honoured HTTPS_PROXY; a KF behind a corporate proxy must stay reachable.
+    seen = []
+
+    class Proxy(socketserver.StreamRequestHandler):
+        def handle(self):
+            seen.append(self.rfile.readline().decode().strip())
+            while (line := self.rfile.readline().decode().strip()) != "":
+                seen.append(line)
+            self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as proxy:
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        monkeypatch.setenv("HTTPS_PROXY", f"http://asha:s3cret@127.0.0.1:{proxy.server_address[1]}")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        client = sys.modules["hermes_kf.client"].KFClient("https://kf.example/knowledge-fabric", "sk_test_key")
+        with pytest.raises(sys.modules["hermes_kf.client"].KFError):
+            client.context("c1", timeout=2)
+        proxy.shutdown()
+    assert seen[0] == "CONNECT kf.example:443 HTTP/1.1"
+    assert "Proxy-Authorization: Basic YXNoYTpzM2NyZXQ=" in seen
+    assert not any("sk_test_key" in line for line in seen)  # the KF key stays inside the tunnel
+
+
+@pytest.mark.skipif(kfp.fcntl is None, reason="no file locks on this platform")
+def test_another_process_creating_the_collection_is_waited_for(home, kf):
+    lock = home / "sarvam-knowledge-fabric" / "collection.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)  # stands in for a second Hermes process
+    kfp.fcntl.flock(fd, kfp.fcntl.LOCK_EX)
+    started = threading.Thread(target=provider, args=(home,))
+    started.start()
+    time.sleep(0.3)
+    assert kf.collections == {}  # waiting, not creating a second one
+    kfp.save_settings(home, {"collection_id": "theirs"})  # the other process finishes first
+    os.close(fd)
+    started.join(5)
+    assert kf.collections == {} and kfp.load_settings(home).collection_id == "theirs"

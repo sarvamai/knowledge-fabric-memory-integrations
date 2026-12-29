@@ -47,7 +47,8 @@ The agent answers without memory; nothing here blocks a turn for long.
 - Recall has a fixed time budget on the clock (`recall_timeout_seconds`).
 - After two failed calls in a row, Knowledge Fabric is not called for 30 seconds.
 - A refused key or a missing collection turns recall off for the session, and turns are kept on disk.
-- Connections are kept open and reused. Redirects are never followed. `HTTPS_PROXY` is not used.
+- Connections are kept open and reused. Redirects are never followed. An `http://` proxy in
+  `HTTPS_PROXY` is used, and `NO_PROXY` is honoured.
 
 ## Who gets memory
 

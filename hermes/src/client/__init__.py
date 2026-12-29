@@ -2,16 +2,19 @@
 routes (create, messages, context, recall) and the memory MCP tools.
 
 Standard library only, so the plugin adds nothing to Hermes' pinned venv.
-Connections are kept alive and reused; redirects are never followed.
+Connections are kept alive and reused; redirects are never followed; an
+HTTPS_PROXY in the environment is used, as urllib would.
 """
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import ssl
 import threading
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +68,7 @@ class KFClient:
         self._host, self._port, self._prefix = host, url.port, url.path
         self._api_key = api_key
         self._timeout = timeout
+        self._proxy = _proxy_for(host) if self._https else None
         self._idle: list[http.client.HTTPConnection] = []
         self._lock = threading.Lock()
 
@@ -184,9 +188,15 @@ class KFClient:
             if conn.sock is not None:
                 conn.sock.settimeout(timeout)
             return conn, True
-        if self._https:
+        if not self._https:
+            return http.client.HTTPConnection(self._host, self._port, timeout=timeout), False
+        if self._proxy is None:
             return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=_TLS), False
-        return http.client.HTTPConnection(self._host, self._port, timeout=timeout), False
+        # CONNECT through the proxy, then TLS to KF inside the tunnel.
+        proxy_host, proxy_port, proxy_headers = self._proxy
+        conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout, context=_TLS)
+        conn.set_tunnel(self._host, self._port or 443, headers=proxy_headers)
+        return conn, False
 
     def _give(self, conn: http.client.HTTPConnection) -> None:
         with self._lock:
@@ -194,6 +204,21 @@ class KFClient:
                 self._idle.append(conn)
                 return
         conn.close()
+
+
+def _proxy_for(host: str) -> tuple[str, int, dict[str, str]] | None:
+    """The environment's HTTPS proxy for ``host`` (HTTPS_PROXY, NO_PROXY), if it is an http:// one."""
+    raw = urllib.request.getproxies().get("https")
+    if not raw or urllib.request.proxy_bypass(host):
+        return None
+    url = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+    if url.scheme != "http" or not url.hostname:
+        return None
+    headers = {}
+    if url.username:
+        login = f"{urllib.parse.unquote(url.username)}:{urllib.parse.unquote(url.password or '')}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(login.encode()).decode()
+    return url.hostname, url.port or 80, headers
 
 
 def _seg(value: str) -> str:
