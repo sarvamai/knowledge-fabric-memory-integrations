@@ -4,6 +4,7 @@ fake Knowledge Fabric server."""
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -43,8 +44,14 @@ def _stub_hermes() -> None:
     def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
         return threading.Thread(target=target, name=name, daemon=daemon, args=args, kwargs=kwargs or {})
 
+    @dataclasses.dataclass
+    class RecallStatus:
+        provider_label: str
+        count: int
+
     sdk.Plugin, sdk.SetupContext, sdk.memory = Plugin, object, memory
     memory.MemoryProvider, memory.spawn_context_thread = MemoryProvider, spawn_context_thread
+    memory.RecallStatus = RecallStatus
     sys.modules.update({"hermes_sdk": sdk, "hermes_sdk.memory": memory})
 
 

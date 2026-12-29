@@ -46,7 +46,10 @@ The agent answers without memory; nothing here blocks a turn for long.
 
 - Starting a session never waits for the network: the collection (on a first run) and the context
   block are fetched in the background. A block that arrives late is used from the next prompt build.
-- Recall has a fixed time budget on the clock (`recall_timeout_seconds`); a memory tool has 10 seconds.
+- Recall has a fixed time budget on the clock (`recall_timeout_seconds`); a memory tool has 10 seconds,
+  a send 3.
+- A memory already shown in the conversation is not recalled into it again: Hermes sends every earlier
+  recall block with each request. The list starts over after `/new`, `/resume` or a compaction.
 - After two failed calls in a row, Knowledge Fabric is not called for 30 seconds. Reads (recall, the
   context block, tools) and sends are counted apart, so one can pause while the other goes on. A 429 is
   waited out for as long as its `Retry-After` says, up to 5 minutes.
@@ -82,7 +85,8 @@ The agent answers without memory; nothing here blocks a turn for long.
   `config.json` beside it.
 - **Credential:** your API key is stored by Hermes in `$HERMES_HOME/.env` and read through Hermes' secrets.
   Usage is billed to the key's organisation.
-- **Background work:** one thread per session sends turns; it stops when the session ends.
+- **Background work:** none of its own. Turns are sent on the memory worker Hermes already runs; recall and
+  the first context fetch each use a short-lived thread.
 
 ## Layout
 

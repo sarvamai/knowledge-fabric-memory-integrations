@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import os
-import queue
 import secrets
 import tempfile
 import threading
@@ -26,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from hermes_sdk.memory import MemoryProvider, spawn_context_thread
+from hermes_sdk.memory import MemoryProvider, RecallStatus, spawn_context_thread
 
 try:
     import fcntl
@@ -45,10 +44,10 @@ LOCAL_PLATFORMS = frozenset({"cli", "gui", "tui", "acp", "desktop"})
 TOOLS = ("memory_find", "memory_read", *render.WRITE_TOOLS)
 _CONTEXT_TIMEOUT = 3.0
 _CONTEXT_WAIT = 1.0  # how long a system prompt waits for the context block
-_SHUTDOWN_WAIT = 1.5
+_SEND_TIMEOUT = 3.0  # at exit Hermes waits 5 s for its memory worker
+_FLUSH_MAX = 20  # kept turns resent after one send, so the worker is not held for long
 _TOOL_WAIT = 10.0
 _QUERY_MAX_CHARS = 2000
-_QUERY_MIN_CHARS = 3  # Hermes already drops "ok", "thanks" and slash commands
 _SPOOL_MAX_BYTES = 8 << 20
 _SPOOL_MAX_AGE_MS = 7 * 24 * 3600 * 1000
 _BREAKER_FAILURES = 2
@@ -248,7 +247,6 @@ def _nothing() -> None:
 class KnowledgeFabricMemoryProvider(MemoryProvider):
     def __init__(self) -> None:
         self._initialized = False
-        self._sender: threading.Thread | None = None
         self._reset()
 
     def _reset(self) -> None:
@@ -271,10 +269,9 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         self._recall_block = ""
         self._breaker = _Breaker()
         self._lock = threading.Lock()
-        self._outbox: queue.Queue[Turn | None] = queue.Queue()
-        self._sender = None
+        self._shown: set[str] = set()  # ids of memories already in this conversation's transcript
+        self._last_recall: RecallStatus | None = None
         self._inflight: Turn | None = None
-        self._stop = threading.Event()
         self._spool_trimmed = False
 
     @property
@@ -348,7 +345,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             logger.warning("%s: memory is off (%s)", NAME, _describe(e))
 
     def _initialize(self, session_id: str, **kwargs: Any) -> None:
-        self.shutdown()  # a second initialize: one sender, and nothing left from the last session
+        self.shutdown()  # a second initialize: nothing left from the last session
         self._reset()
         self._initialized = True
         self._home = Path(kwargs["hermes_home"])
@@ -374,12 +371,10 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             allowed = TOOLS if self._writes else TOOLS[:2]
             self._tools = [t for t in bundled_tools() if t.name in allowed]
         if not self._writes:
-            return  # subagents and cron runs recall, but need neither the block nor a sender
+            return  # subagents and cron runs recall, but get no context block
         # Nothing here waits for the network: the collection (on a first run) and the
         # context block are fetched while Hermes finishes starting.
         self._start = _Call(functools.partial(_begin, self._client, self._home, self._collection), f"{NAME}-start")
-        self._sender = spawn_context_thread(functools.partial(self._send_loop, self._outbox), name=f"{NAME}-sync")
-        self._sender.start()
 
     def _settle(self, wait: float) -> None:
         """Take the session's start if it ends within ``wait``. A slow one is not
@@ -413,12 +408,11 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         session_id = session_id or self._session_id
         if not self._enabled or not self._is_owner(self._author):
             return ""
-        if len("".join(query.split())) < _QUERY_MIN_CHARS:
-            return ""
         key = (session_id, query)
         with self._lock:
             if key == self._recall_key:
                 return self._recall_block
+            self._last_recall = None
         self._settle(0.0)
         client, cid, settings = self._client, self._cid, self._settings
         if not cid or not self._breaker.allows("read"):
@@ -437,10 +431,28 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             logger.info("%s: recall skipped (%s)", NAME, _describe(call.error))
             return ""
         self._breaker.succeeded("read")
-        block = render.recalled(call.result, known=self._context)
+        # Hermes keeps each recall block in the transcript and sends it again with every later
+        # request, so a memory shown once is not shown again until the transcript changes.
+        fresh = [m for m in call.result if m.id not in self._shown]
+        block = render.recalled(fresh, known=self._context)
         with self._lock:
+            self._shown.update(m.id for m in fresh if m.id)
             self._recall_key, self._recall_block = key, block
+            self._last_recall = (
+                RecallStatus(provider_label="Knowledge Fabric", count=block.count("\n- ")) if block else None
+            )
         return block
+
+    def recall_status(self) -> RecallStatus | None:
+        return self._last_recall
+
+    @_fail_open(_nothing)
+    def on_session_switch(self, new_session_id: str, **kwargs: Any) -> None:
+        """/new, /resume, /branch or a compaction: earlier recall blocks may be gone from the transcript."""
+        self._session_id = str(new_session_id or self._session_id)
+        with self._lock:
+            self._shown.clear()
+            self._recall_key = None
 
     @_fail_open(_nothing)
     def sync_turn(
@@ -464,7 +476,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             if text
         ]
         if batch:
-            self._outbox.put((sid, batch))
+            self._deliver((sid, batch))
 
     @_fail_open(list)
     def get_tool_schemas(self) -> list[dict[str, Any]]:
@@ -514,27 +526,11 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
 
     @_fail_open(_nothing)
     def shutdown(self) -> None:
-        sender, outbox = self._sender, self._outbox
-        if sender is None:
-            return
-        self._sender = None
-        # From here the sender keeps what it takes on disk; only a send already on the wire is waited for.
-        self._stop.set()
-        outbox.put(None)
-        sender.join(timeout=_SHUTDOWN_WAIT)
-        unsent: list[Turn] = []
+        # Hermes has already waited for its memory worker. A send still out may yet land; KF stores it once.
         with self._lock:
-            if sender.is_alive() and self._inflight:
-                unsent.append(self._inflight)  # may still land; KF stores it once (same ids)
-        while True:
-            try:
-                item = outbox.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                unsent.append(item)
-        outbox.put(None)  # the drain took the first: a sender still in a send must find one and end
-        self._spool(unsent)
+            turn, self._inflight = self._inflight, None
+        if turn:
+            self._spool([turn])
 
     def _message(self, session_id: str, role: str, text: str, at: int) -> dict[str, Any]:
         # The same id on a resend, so KF stores the message once.
@@ -547,38 +543,28 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             "metadata": {"source": "hermes", "platform": self._platform},
         }
 
-    def _send_loop(self, outbox: queue.Queue[Turn | None]) -> None:
-        self._guarded(self._flush_spool)
-        while (item := outbox.get()) is not None:
-            with self._lock:
-                self._inflight = item
-            self._guarded(self._deliver, item)
-            with self._lock:
-                self._inflight = None
-
-    def _guarded(self, step: Callable[..., None], *args: Any) -> None:
-        """A step of the sender that cannot end the thread; a turn it was sending is kept."""
-        try:
-            step(*args)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("%s: sender error (%s)", NAME, _describe(e))
-            self._spool(list(args))
-
     def _deliver(self, turn: Turn) -> None:
-        """Send one turn. It is kept on disk when KF is down, refuses the key or
-        the collection, or has no collection yet, and when Hermes is stopping."""
-        if self._stop.is_set() or not self._cid or not self._breaker.allows("send"):
+        """Send one turn. Hermes calls ``sync_turn`` on its own memory worker, one turn at a
+        time, so this blocks no one. The turn is kept on disk when KF is down, refuses the
+        key or the collection, or has no collection yet."""
+        if not self._cid or not self._breaker.allows("send"):
             self._spool([turn])
             return
+        with self._lock:
+            self._inflight = turn
         try:
-            self._client.send_messages(self._cid, *turn)
-        except KFError as e:
-            self._breaker.failed("send", e)
-            if _keeps(e):
+            self._client.send_messages(self._cid, *turn, timeout=_SEND_TIMEOUT)
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, the turn is not lost
+            if isinstance(e, KFError):
+                self._breaker.failed("send", e)
+            if not isinstance(e, KFError) or _keeps(e):
                 self._spool([turn])
             else:
                 logger.warning("%s: turn not stored (%s)", NAME, _describe(e))
             return
+        finally:
+            with self._lock:
+                self._inflight = None
         self._breaker.succeeded("send")
         self._flush_spool()
 
@@ -631,8 +617,8 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         _write_private(path, "".join(line + "\n" for line in reversed(kept)))
 
     def _flush_spool(self) -> None:
-        """Resend kept turns, oldest first, until KF cannot take one now. Turns
-        older than a week are dropped, sent or not."""
+        """Resend kept turns, oldest first, until KF cannot take one now, at most
+        ``_FLUSH_MAX`` at a time. Turns older than a week are dropped, sent or not."""
         path = self._spool_path()
         if not path.exists():
             return
@@ -641,6 +627,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         cutoff = int(time.time() * 1000) - _SPOOL_MAX_AGE_MS
         handled: set[str] = set()
         blocked = False
+        resent = 0
         for line in lines:
             try:
                 entry = json.loads(line)
@@ -652,11 +639,12 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
             if expired:
                 handled.add(line)
                 continue
-            if blocked or self._stop.is_set() or not self._cid or not self._breaker.allows("send"):
+            if blocked or resent >= _FLUSH_MAX or not self._cid or not self._breaker.allows("send"):
                 blocked = True
                 continue
+            resent += 1
             try:
-                self._client.send_messages(self._cid, session_id, messages)
+                self._client.send_messages(self._cid, session_id, messages, timeout=_SEND_TIMEOUT)
             except KFError as e:
                 self._breaker.failed("send", e)
                 if _keeps(e):

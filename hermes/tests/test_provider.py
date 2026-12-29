@@ -28,19 +28,6 @@ def turn(p, text, at=None):
     return ("s1", [p._message("s1", "user", text, at or int(time.time() * 1000))])
 
 
-def ended(thread, seconds=3.0):
-    thread.join(seconds)
-    return not thread.is_alive()
-
-
-def drain(p):
-    """Wait until the sender has sent everything queued."""
-    deadline = time.time() + 5
-    while not p._outbox.empty() and time.time() < deadline:
-        time.sleep(0.01)
-    time.sleep(0.1)
-
-
 def test_collection_is_created_once_and_setup_never_blanks_it(home, kf):
     first = provider(home)._cid
     assert kf.collections[first]["memory_settings"]["user_names"] == ["Asha Rao", "Asha"]
@@ -84,7 +71,6 @@ def test_memory_is_off_for_anyone_but_the_owner_in_a_direct_chat(home, kf, kwarg
     assert p.prefetch("where should I eat?") == ""
     assert p.get_tool_schemas() == []
     p.sync_turn("I'm vegan", "noted")
-    drain(p)
     assert kf.requests == []  # nothing is created or fetched for them either
 
 
@@ -99,7 +85,6 @@ def test_owner_direct_chat_gets_memory(home, kf, kwargs):
     p = provider(home, platform="telegram", **kwargs)
     assert p.system_prompt_block()
     p.sync_turn("hi", "hello", turn_author={"id": "42", "name": "Asha", "is_bot": False})
-    drain(p)
     assert len(kf.sent) == 1
 
 
@@ -122,7 +107,6 @@ def test_slow_recall_gives_no_block_instead_of_waiting(home, kf):
 def test_sync_turn_sends_the_user_then_the_agent(home, kf):
     p = provider(home)
     p.sync_turn("I'm moving to Pune", "Congrats!", session_id="s1")
-    drain(p)
     (sent,) = kf.sent
     assert sent["session_id"] == "s1"
     assert [(m["role"], m["text"]) for m in sent["messages"]] == [
@@ -139,7 +123,6 @@ def test_sync_turn_sends_the_user_then_the_agent(home, kf):
 def test_subagents_cron_and_bots_are_not_stored(home, kf, init, author):
     p = provider(home, **init)
     p.sync_turn("hello", "hi", turn_author=author)
-    drain(p)
     assert kf.sent == []
 
 
@@ -147,10 +130,8 @@ def test_turns_kept_while_kf_is_down_are_sent_later(home, kf):
     kf.fail_messages = [503]
     p = provider(home)
     p.sync_turn("first", "one")
-    drain(p)
     assert kf.sent == [] and len(p._spool_lines()) == 1
     p.sync_turn("second", "two")
-    drain(p)
     assert [b["messages"][0]["text"] for b in kf.sent] == ["second", "first"]
     assert p._spool_lines() == []
 
@@ -159,25 +140,23 @@ def test_a_refused_turn_is_not_kept(home, kf):
     kf.fail_messages = [402]  # no balance: a retry won't fix it
     p = provider(home)
     p.sync_turn("hello", "hi")
-    drain(p)
     assert kf.sent == [] and p._spool_lines() == []
 
 
-def test_shutdown_keeps_turns_that_were_not_sent(home, kf, monkeypatch):
-    monkeypatch.setattr(kfp, "_SHUTDOWN_WAIT", 0.2)
+def test_a_turn_still_being_sent_at_shutdown_is_kept(home, kf):
+    # Hermes waits 5 s for its memory worker at exit, then shuts the provider down whatever is still out.
     p = provider(home)
     release = threading.Event()
     real_send = p._client.send_messages
     p._client.send_messages = lambda *a, **k: (release.wait(5), real_send(*a, **k))[1]  # KF hangs
-    p.sync_turn("first", "one")
-    p.sync_turn("second", "two")
+    worker = threading.Thread(target=p.sync_turn, args=("first", "one"))
+    worker.start()
     time.sleep(0.1)
-    sender = p._sender
     p.shutdown()
     kept = [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()]
     release.set()
-    assert kept == ["first", "second"]
-    assert ended(sender)  # not left waiting for a turn that will never come
+    worker.join(5)
+    assert kept == ["first"]
 
 
 def test_unsent_file_is_private_and_a_bad_line_does_not_stop_sending(home, kf):
@@ -221,22 +200,21 @@ def test_two_sessions_of_a_profile_share_the_unsent_file_without_losing_turns(ho
     kf.fail_messages = []
     a._breaker = kfp._Breaker()
     a._flush_spool()
+    assert len(a._spool_lines()) == 20  # a backlog goes 20 at a time: the worker is Hermes's, not ours to hold
+    a._flush_spool()
     texts = {m["text"] for batch in kf.sent for m in batch["messages"]}
     assert texts == {f"{n}{i}" for n in "ab" for i in range(20)}
     assert a._spool_lines() == []
 
 
-def test_a_page_answered_with_200_does_not_stop_the_sender(home, kf):
+def test_a_page_answered_with_200_keeps_the_turn_and_sending_goes_on(home, kf):
     p = provider(home)
     kf.html = True
     p.sync_turn("first", "one")
-    drain(p)
     kf.html = False
     time.sleep(0.1)
     p._breaker = kfp._Breaker()
     p.sync_turn("second", "two")
-    drain(p)
-    assert p._sender.is_alive()
     assert [b["messages"][0]["text"] for b in kf.sent] == ["second", "first"]
 
 
@@ -350,7 +328,8 @@ def test_a_down_kf_is_not_called_again_until_the_cooldown_passes(home, kf, monke
     assert time.time() - started < 0.05 and len(kf.recalls) == 2
     clock[0] += 31
     assert "Baner" in p.prefetch("fourth question")
-    assert "Baner" in p.prefetch("fifth question")
+    p.prefetch("fifth question")
+    assert len(kf.recalls) == 4  # called again, not just the one probe
 
 
 def test_a_refused_key_turns_recall_off_for_the_session(home, kf):
@@ -368,12 +347,10 @@ def test_turns_wait_on_disk_while_the_key_or_the_collection_is_refused(home, kf,
     p = provider(home)
     p.sync_turn("first", "one")
     p.sync_turn("second", "two")
-    drain(p)
     assert kf.sent == [] and len(p._spool_lines()) == 2
     kf.fail_messages = []
-    later = provider(home)
-    drain(later)
-    assert sorted(b["messages"][0]["text"] for b in kf.sent) == ["first", "second"]
+    provider(home).sync_turn("third", "three")  # a later session, once it is fixed
+    assert sorted(b["messages"][0]["text"] for b in kf.sent) == ["first", "second", "third"]
 
 
 def test_without_a_key_memory_is_off_and_nothing_is_kept(home, kf, monkeypatch):
@@ -381,14 +358,15 @@ def test_without_a_key_memory_is_off_and_nothing_is_kept(home, kf, monkeypatch):
     monkeypatch.delenv("SARVAM_KNOWLEDGE_FABRIC_API_KEY")
     p = provider(home)
     p.sync_turn("hello", "hi")
-    assert p.system_prompt_block() == "" and p._sender is None and p._spool_lines() == []
+    assert p.system_prompt_block() == "" and p._spool_lines() == []
 
 
 def test_connections_are_reused_and_a_dropped_one_is_retried_once(home, kf):
     p = provider(home)
     p.system_prompt_block()
     for q in ("question one", "question two", "question three"):
-        assert p.prefetch(q)
+        p.prefetch(q)
+    assert len(kf.recalls) == 3
     assert kf.connections <= 2  # the collection and context calls, then recall on the same connection
     kf.close_after_reply = True
     p.prefetch("question four")  # answered, then the server drops the idle connection
@@ -397,11 +375,6 @@ def test_connections_are_reused_and_a_dropped_one_is_retried_once(home, kf):
     # A write is never sent twice, so it must not be the call that finds the dead connection.
     assert "error" not in json.loads(p.handle_tool_call("memory_write", {"text": "likes tea"}))
     assert len(kf.tool_calls) == 1
-
-
-def test_a_short_query_is_not_recalled(home, kf):
-    p = provider(home)
-    assert p.prefetch("k ") == "" and all(r["query"] != "k " for r in kf.recalls)
 
 
 def test_an_https_proxy_in_the_environment_is_used(monkeypatch):
@@ -453,11 +426,9 @@ def test_starting_never_waits_for_kf_and_a_first_turn_is_stored_once_the_collect
     p.initialize("s1", hermes_home=str(tmp_path), platform="cli")
     assert time.time() - started < 0.2
     p.sync_turn("said before the collection existed", "ok")
-    drain(p)
     assert kf.sent == [] and len(p._spool_lines()) == 1
     p._start.done(5)
     p.sync_turn("second", "ok")
-    drain(p)
     assert sorted(b["messages"][0]["text"] for b in kf.sent) == ["said before the collection existed", "second"]
 
 
@@ -478,7 +449,6 @@ def test_a_late_context_block_is_not_a_failure_and_is_used_when_it_arrives(home,
 def test_half_an_emoji_does_not_lose_the_turn(home, kf):
     p = provider(home)
     p.sync_turn("great \ud83d", "ok")  # a cut-off surrogate pair cannot be encoded
-    drain(p)
     assert kf.sent[0]["messages"][0]["text"] == "great ?"
 
 
@@ -505,10 +475,24 @@ def test_a_429_is_waited_out_for_as_long_as_kf_asks(home, kf, monkeypatch):
 
 def test_a_second_initialize_starts_clean(home, kf):
     p = provider(home)
-    first_sender = p._sender
     p.initialize("s2", hermes_home=str(home), platform="telegram", user_id="99", chat_id="99", chat_type="dm")
-    assert ended(first_sender) and p._sender is None  # one sender at most
     assert p.system_prompt_block() == "" and p.get_tool_schemas() == [] and p._cid == ""  # nothing of the owner's
+
+
+def test_a_memory_already_in_the_transcript_is_not_recalled_again(home, kf):
+    # Hermes replays every earlier recall block with each request: a repeat is paid for on every later turn.
+    p = provider(home)
+    assert "Baner" in p.prefetch("where should I eat tonight?")
+    assert p.recall_status().count == 1
+    kf.memories = [
+        *kf.memories,
+        {"id": "m2", "type": "fact", "text": "The user has a dog called Mango.", "updated_at": 0},
+    ]
+    second = p.prefetch("where can I walk the dog near there?")
+    assert "Mango" in second and "Baner" not in second
+    assert p.prefetch("anything else nearby?") == "" and p.recall_status() is None
+    p.on_session_switch("s1", reason="compression")  # the earlier blocks may be gone now
+    assert "Baner" in p.prefetch("where should I eat tonight?")
 
 
 def test_sends_that_work_do_not_hide_a_recall_that_is_down(home, kf):
@@ -518,7 +502,6 @@ def test_sends_that_work_do_not_hide_a_recall_that_is_down(home, kf):
     for i in range(6):
         p.prefetch(f"question number {i}")
         p.sync_turn(f"turn {i}", "ok")
-        drain(p)
     assert len(kf.recalls) == 2  # then paused, so a turn stops paying the recall deadline
     assert len(kf.sent) == 6 and p._spool_lines() == []  # and sends go on
 
@@ -529,5 +512,4 @@ def test_a_collection_id_that_cannot_be_saved_is_still_used(tmp_path, kf, monkey
     monkeypatch.setattr(kfp, "save_settings", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
     p = provider(tmp_path)
     p.sync_turn("hello", "hi")
-    drain(p)
     assert len(kf.collections) == 1 and len(kf.sent) == 1

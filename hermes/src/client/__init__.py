@@ -108,12 +108,15 @@ class KFClient:
             raise KFError(0, "bad_response", "KF created a collection without an id")
         return cid
 
-    def send_messages(self, collection_id: str, session_id: str, messages: list[dict[str, Any]]) -> None:
+    def send_messages(
+        self, collection_id: str, session_id: str, messages: list[dict[str, Any]], *, timeout: float | None = None
+    ) -> None:
         # Repeatable: KF stores a message id once.
         self._rest(
             "POST",
             f"/api/v1/collections/{_seg(collection_id)}/messages",
             {"session_id": session_id, "messages": messages},
+            timeout=timeout,
         )
 
     def context(self, collection_id: str, *, timeout: float | None = None) -> str:
