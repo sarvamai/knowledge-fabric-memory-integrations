@@ -14,6 +14,7 @@ class FakeKF {
   failCreates: number[] = [];
   failRecalls: number[] = [];
   page = false; // answer 200 with an HTML page
+  silentTools = false; // a memory tool gets no answer
   holdContext?: Promise<void>; // the context route answers only after this
   holdMessages?: Promise<void>;
   redirect = ""; // answer 302 to this URL
@@ -32,6 +33,7 @@ class FakeKF {
     }
     if (this.page) return new Response("<html>maintenance</html>", { status: 200 });
     if (path === "/mcp/memory") {
+      if (this.silentTools) throw new DOMException("timed out", "TimeoutError");
       const text = JSON.stringify({ results: [], withheld_weak_matches: 0 });
       return json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } });
     }
@@ -68,15 +70,20 @@ class FakeKF {
 type Hooks = Record<string, (event: any, ctx: any) => any>;
 
 // `saved` stands in for openclaw.json; `saveFails` makes it read-only.
-function load(kf: FakeKF, config: Record<string, unknown> = {}, opts: { saved?: any; saveFails?: boolean; noRuntime?: boolean } = {}) {
+function load(
+  kf: FakeKF,
+  config: Record<string, unknown> = {},
+  opts: { saved?: any; saveFails?: boolean; noRuntime?: boolean; denied?: string[] } = {},
+) {
   const stateDir = mkdtempSync(join(tmpdir(), "kf-openclaw-"));
   const hooks: Hooks = {};
   const tools: Record<string, (ctx: any) => any> = {};
   const saved: any = opts.saved ?? {};
+  const warnings: string[] = [];
   let capability: any;
   const api = {
     pluginConfig: { apiKey: "sk_test_key", baseUrl: "https://kf.test", userNames: ["Asha Rao", "Asha"], ...config },
-    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    logger: { debug() {}, info() {}, warn: (m: string) => warnings.push(m), error() {} },
     runtime: {
       state: {
         resolveStateDir: () => {
@@ -101,11 +108,12 @@ function load(kf: FakeKF, config: Record<string, unknown> = {}, opts: { saved?: 
     registerTool: (factory: (ctx: any) => any, opts: { name: string }) => (tools[opts.name] = factory),
   };
   register(api as any);
-  // What OpenClaw does with the tool factories: a tool the factory does not return is not in the turn's list.
-  const hookCtx = (ctx: any) => ({
-    ...ctx,
-    toolAuthority: { allows: (name: string) => tools[name]?.(ctx) != null, assertActive() {} },
-  });
+  // What OpenClaw does with the tool factories: it builds a run's tools before its prompt, and a tool the
+  // factory does not return, or the tool policy denies, is not in the turn's list.
+  const hookCtx = (ctx: any) => {
+    const built = new Set(Object.keys(tools).filter((name) => tools[name](ctx) != null));
+    return { ...ctx, toolAuthority: { allows: (name: string) => built.has(name) && !opts.denied?.includes(name), assertActive() {} } };
+  };
   const ask = (prompt: string, ctx: any = OWNER, messages: any[] = []) => hooks.before_prompt_build({ prompt, messages }, hookCtx(ctx));
   // One turn as OpenClaw runs it: the prompt hook, then agent_end with the transcript.
   const turn = async (event: any = TURN, ctx: any = OWNER) => {
@@ -113,7 +121,7 @@ function load(kf: FakeKF, config: Record<string, unknown> = {}, opts: { saved?: 
     await hooks.agent_end(event, hookCtx(ctx));
   };
   const rules = (names: string[]) => (capability.promptBuilder({ availableTools: new Set(names) }) as string[]).join("\n");
-  return { hooks, tools, stateDir, saved, ask, turn, rules };
+  return { hooks, tools, stateDir, saved, ask, turn, rules, warnings };
 }
 
 // The owner's own turn in their main session, as OpenClaw describes it to a tool factory and a hook.
@@ -586,12 +594,17 @@ test("OpenClaw's own /new prompt gets the context block but no recall, and is no
   expect(kf.sent()).toEqual([]);
 });
 
-test("once someone other than the owner has spoken in a session, nothing more of the owner's goes into its prompt", async () => {
-  const { ask } = load(kf, { collectionId: "mine" });
-  // As OpenClaw stamps a person's message.
-  const messages = [{ role: "user", content: "hi, I'm Ravi", provenance: { kind: "external_user" }, __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Hello Ravi." }];
+test.each([
+  ["no provenance, as OpenClaw stamps a person's message", undefined],
+  ["external_user", { kind: "external_user" }],
+  ["a kind OpenClaw may add later", { kind: "relayed_user" }],
+])("once someone other than the owner has spoken in a session (%s), nothing more of the owner's goes into its prompt", async (_name, provenance) => {
+  const { ask, warnings } = load(kf, { collectionId: "mine" });
+  const messages = [{ role: "user", content: "hi, I'm Ravi", provenance, __openclaw: { senderIsOwner: false } }, { role: "assistant", content: "Hello Ravi." }];
   expect(await ask("what's their cat called?", OWNER, messages)).toBeUndefined();
+  expect(await ask("and their dog?", OWNER, messages)).toBeUndefined();
   expect(kf.calls).toEqual([]);
+  expect(warnings.filter((w) => w.includes("someone other than the owner"))).toHaveLength(1);
 });
 
 test.each(["internal_system", "inter_session"])("a message of OpenClaw's own (%s) does not lock the owner out of memory", async (kind) => {
@@ -613,4 +626,50 @@ test.each([
   expect(kf.calls.filter((c) => c.path === "/api/v1/collections")).toHaveLength(attempts);
   // Every turn is still kept for when there is a collection.
   expect(kept(stateDir)).toHaveLength(5);
+});
+
+test("a cron job the owner set up can read memory, never change it, and nothing is recalled or stored", async () => {
+  // As OpenClaw describes an isolated cron run: it leaves senderIsOwner out for the owner's job.
+  const job = { agentId: "main", sessionKey: "agent:main:cron:j1:run:x1", sessionId: "x1", runId: "rj", trigger: "cron", inputProvenance: { kind: "internal_system" } };
+  const { tools, ask, turn } = load(kf, { collectionId: "mine" });
+  expect(Object.keys(tools).filter((name) => tools[name](job) != null).sort()).toEqual(["memory_find", "memory_read"]);
+  await tools.memory_find(job).execute("call-1", { query: "standing meetings" });
+  expect(kf.calls.map((c) => c.path)).toEqual(["/mcp/memory"]);
+  expect(await ask("Send the morning summary.", job)).toBeUndefined();
+  await turn(TURN, job);
+  expect(kf.calls).toHaveLength(1);
+  // OpenClaw marks a job someone else set up.
+  for (const name of Object.keys(tools)) expect(tools[name]({ ...job, senderIsOwner: false })).toBeNull();
+});
+
+test("with memoryTools off, the owner gets no tools but is still recalled for and stored, with the rules in once", async () => {
+  const { tools, ask, turn } = load(kf, { collectionId: "mine", memoryTools: false });
+  for (const name of Object.keys(tools)) expect(tools[name](OWNER)).toBeNull();
+  const out = await ask("where should I eat tonight?");
+  expect(out.prependContext).toContain("## Memory");
+  expect(out.prependContext).toContain("The user is vegetarian.");
+  expect(out.prependContext).toContain("near Baner");
+  const later = await ask("and tomorrow?", OWNER, [{ role: "user", content: "where should I eat tonight?", __openclaw: { modelPromptProjection: { text: out.prependContext } } }]);
+  expect(later?.prependContext ?? "").not.toContain("## Memory");
+  await turn();
+  expect(kf.sent()).toHaveLength(1);
+  // A stranger still gets nothing.
+  expect(await ask("what's their cat called?", { ...OWNER, runId: "r9", senderIsOwner: false })).toBeUndefined();
+});
+
+test("an owner turn left without the memory tools by the tool policy says so in the log, once", async () => {
+  const { ask, warnings } = load(kf, { collectionId: "mine" }, { denied: ["memory_find"] });
+  expect(await ask("where should I eat tonight?")).toBeUndefined();
+  expect(await ask("and tomorrow?", { ...OWNER, runId: "r2" })).toBeUndefined();
+  expect(kf.calls).toEqual([]);
+  expect(warnings.filter((w) => w.includes("not in the owner's tool list"))).toHaveLength(1);
+});
+
+test("a change that gets no answer says it may still have been saved; a lookup does not", async () => {
+  kf.silentTools = true;
+  const { tools, ask } = load(kf, { collectionId: "mine" });
+  await ask("remember that I moved to Pune");
+  const error = async (name: string) => JSON.parse((await tools[name](OWNER).execute("call-1", { text: "x", query: "x" })).content[0].text).error;
+  expect(await error("memory_write")).toContain("the change may still have been saved");
+  expect(await error("memory_find")).not.toContain("saved");
 });

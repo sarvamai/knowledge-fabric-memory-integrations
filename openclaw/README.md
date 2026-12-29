@@ -47,7 +47,8 @@ Two OpenClaw settings can leave memory off without an error:
   owner. If `openclaw doctor` says "No channel command owner is configured", add your id to
   `commands.ownerAllowFrom`, e.g. `["telegram:123456789"]`. The CLI and the local Control UI need nothing.
 - **A narrow tool profile.** `tools.profile` `minimal`, `coding` and `messaging` leave out this plugin's
-  tools, and without `memory_find` there is no memory. Add them:
+  tools, and without `memory_find` there is no memory; the Gateway log says so once. Add them, or set
+  `memoryTools` to `false`:
 
 ```json
 {
@@ -68,7 +69,8 @@ Two OpenClaw settings can leave memory off without an error:
 | `userNames` | | names you go by, full name first (set when the collection is created) |
 | `timeZone` | KF's default | your IANA time zone, e.g. `Asia/Kolkata` (set when the collection is created) |
 | `recallLimit` | `5` | memories recalled per turn |
-| `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn; kept between 500 and 5000 |
+| `recallTimeoutMs` | `1500` | a slower recall is skipped for that turn; 500 to 5000 |
+| `memoryTools` | `true` | offer KF's memory tools; `false` still recalls and saves, and the memory rules go in with the context block |
 
 A collection is reused only by its id: an API key belongs to an org, so two people on one key each
 get their own. The created id is saved to the plugin's `collectionId` in your OpenClaw config.
@@ -79,7 +81,8 @@ The agent answers without memory; nothing here blocks a turn for long.
 
 - The first turn ever does not wait for the collection to be made; it gets the memory rules only.
 - Recall has one deadline for the whole call. A turn waits at most 1 second for the context block; one
-  that arrives later is used from the next turn. A memory tool has 10 seconds.
+  that arrives later is used from the next turn. A memory tool has 10 seconds; a change that gets no
+  answer says it may still have been saved.
 - The context block is fetched once for all sessions and again after 10 minutes. A session gets it once:
   OpenClaw keeps it with the first message and resends it, so the prompt cache holds. It is put in again
   after a compaction drops it.
@@ -102,9 +105,12 @@ the owner is (`commands.ownerAllowFrom`); this plugin does not guess.
   plugin's prompt hook with the turn's final tool list, and without `memory_find` in it nothing is
   recalled, no context block is added, the system prompt gets no memory rules and the turn is not stored.
   So a stranger's message, first or later, gets nothing. Denying `memory_find` in your tool policy turns
-  memory off the same way.
+  memory off the same way. With `memoryTools: false` the plugin still asks OpenClaw for the tools and
+  gives none, and the same answer decides.
 - No memory in a group or channel session, a subagent's session (its answer goes back to whoever started
-  it), a cron job's session or an incognito one.
+  it) or an incognito one.
+- A cron job's own session gets the tools that read memory, if you set the job up (OpenClaw marks one set up
+  by anyone else); nothing is recalled or stored there. Where the job delivers its answer is up to you.
 - No memory for a chat-platform message while `session.groupScope` is `"main"` (globally or on a
   binding): groups then share your main session and nothing tells them from a direct chat.
 - Only a turn you started counts: a heartbeat, a cron job, an event or another session's message gets no

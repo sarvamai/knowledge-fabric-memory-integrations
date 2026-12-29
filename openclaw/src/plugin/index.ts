@@ -2,7 +2,8 @@
 //
 // One OpenClaw install is one person's memory: one KF memory collection.
 // KF's context block and recall before a turn, the turn sent to KF after it,
-// and KF's memory tools, only in turns OpenClaw says the owner started.
+// and KF's memory tools, only in turns OpenClaw says the owner started. A
+// scheduled job the owner set up can read memory.
 
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -48,6 +49,7 @@ type Config = {
   recallLimit: number;
   recallTimeoutMs: number;
   timeZone: string;
+  memoryTools: boolean;
 };
 
 function readConfig(raw: Record<string, unknown> = {}): Config {
@@ -60,6 +62,7 @@ function readConfig(raw: Record<string, unknown> = {}): Config {
     recallLimit: clamp(Number(raw.recallLimit) || 5, 1, 20),
     recallTimeoutMs: clamp(Number(raw.recallTimeoutMs) || 1_500, 500, 5_000),
     timeZone: String(raw.timeZone ?? "").trim(),
+    memoryTools: raw.memoryTools !== false,
   };
 }
 
@@ -93,15 +96,23 @@ function userTurn(ctx: { trigger?: string; inputProvenance?: { kind?: string } }
 
 type Stamped = { provenance?: { kind?: string }; __openclaw?: { senderIsOwner?: boolean } } | null;
 
-/** A message a person sent. OpenClaw writes user messages of its own (a system event, a cron
- * reminder, a subagent's report, "continue from the transcript") and marks them not the owner's. */
+const kindOf = (message: unknown) => (message as Stamped)?.provenance?.kind;
+
+/** A message a person sent: OpenClaw stamps it with no provenance. A kind it may add later is not stored as theirs. */
 function fromPerson(message: unknown): boolean {
-  return ((message as Stamped)?.provenance?.kind ?? "external_user") === "external_user";
+  return (kindOf(message) ?? "external_user") === "external_user";
 }
 
-/** Someone other than the owner has spoken in this session, so what is put in its prompt reaches them too. */
+/** A user message OpenClaw wrote itself (a system event, a cron reminder, a subagent's
+ * report, "continue from the transcript"), which it marks as not the owner's. */
+function hostWritten(message: unknown): boolean {
+  return kindOf(message) === "internal_system" || kindOf(message) === "inter_session";
+}
+
+/** Someone other than the owner has spoken in this session, so what is put in its prompt reaches them too.
+ * A kind OpenClaw may add later counts as someone. */
 function othersPresent(messages: readonly unknown[]): boolean {
-  return messages.some((m) => fromPerson(m) && (m as Stamped)?.__openclaw?.senderIsOwner === false);
+  return messages.some((m) => !hostWritten(m) && (m as Stamped)?.__openclaw?.senderIsOwner === false);
 }
 
 function textOf(message: unknown): string {
@@ -243,6 +254,18 @@ export function register(api: OpenClawPluginApi): void {
   const spoolFile = () => join(stateDir(), "unsent.jsonl");
   // Turns OpenClaw let read memory, by run: the owner's own. Only these are stored and may change memory.
   const ownerRuns = new Set<string>();
+  // Runs whose tools OpenClaw built for the owner, whether the tools are given or not (memoryTools false).
+  const offeredRuns = new Set<string>();
+  const remember = (runs: Set<string>, runId: string) => {
+    if (runs.size >= RUNS_MAX) runs.delete(runs.values().next().value as string);
+    runs.add(runId);
+  };
+  const said = new Set<string>();
+  const once = (message: string) => {
+    if (said.has(message)) return;
+    said.add(message);
+    log.warn(`${ID}: ${message}`);
+  };
   const pending = new Set<Turn>(); // taken from a turn, neither sent nor kept yet
   let context: { text: string; at: number } | undefined; // one block for the collection, whatever the session
   let fetching: Promise<void> | undefined;
@@ -460,15 +483,19 @@ export function register(api: OpenClawPluginApi): void {
 
   // Recall and the context block, for a turn whose final tool list has the memory
   // tools: `offered` below is then true, so OpenClaw says the owner is asking.
+  // With memoryTools false, for a turn whose tools OpenClaw built for the owner.
   api.on(
     "before_prompt_build",
     async (event, ctx) => {
       const messages = event.messages ?? [];
-      if (!ctx.toolAuthority?.allows(READ_TOOL) || !userTurn(ctx) || othersPresent(messages)) return undefined;
-      if (ctx.runId) {
-        if (ownerRuns.size >= RUNS_MAX) ownerRuns.delete(ownerRuns.values().next().value as string);
-        ownerRuns.add(ctx.runId);
+      const owner = Boolean(ctx.runId && offeredRuns.has(ctx.runId)) && userTurn(ctx);
+      const allowed = config.memoryTools ? ctx.toolAuthority?.allows(READ_TOOL) : owner;
+      if (!allowed || !userTurn(ctx) || othersPresent(messages)) {
+        if (owner && !allowed) once("the memory tools are not in the owner's tool list (tools.profile, tools.allow or tools.deny); memory is off");
+        else if (owner) once("someone other than the owner has spoken in a session; memory is off there");
+        return undefined;
       }
+      if (ctx.runId) remember(ownerRuns, ctx.runId);
       const cid = created;
       if (!cid) {
         // A first run: the collection is made off the turn's path, and it has nothing to recall yet.
@@ -497,14 +524,19 @@ export function register(api: OpenClawPluginApi): void {
         }
       };
       const hasContext = sent.some((text) => text.includes(USER_MEMORY_OPEN));
+      // Without the tools OpenClaw builds no rules into the system prompt: they go in once, as the block does.
+      const ruleText = config.memoryTools ? "" : rules([]);
+      const hasRules = !ruleText || sent.some((text) => text.includes(ruleText));
       const [block, memories] = await Promise.all([hasContext ? "" : contextBlock(cid), recall()]);
       try {
-        ctx.toolAuthority.assertActive();
+        ctx.toolAuthority?.assertActive();
       } catch {
         return undefined;
       }
       // A memory the conversation already shows is not shown again: it would be paid for on every later request.
-      const text = [userMemory(block), recalled(memories, `${block}\n${shownBefore(sent)}`)].filter(Boolean).join("\n\n");
+      const text = [hasRules ? "" : ruleText, userMemory(block), recalled(memories, `${block}\n${shownBefore(sent)}`)]
+        .filter(Boolean)
+        .join("\n\n");
       return text ? { prependContext: text } : undefined;
     },
     { requiresToolAuthority: true },
@@ -530,11 +562,15 @@ export function register(api: OpenClawPluginApi): void {
     if (turns.length) await keep(turns);
   });
 
-  /** A memory tool is offered only when OpenClaw says the requester is the owner, in a session of theirs alone. */
-  const offered = (ctx: ToolCtx): boolean => {
-    if (ctx.senderIsOwner !== true || !privateSession(ctx.sessionKey)) return false;
+  /** A memory tool is offered only when OpenClaw says the requester is the owner, in a session of theirs
+   * alone. A scheduled job's own session gets the tools that read: OpenClaw marks a job not set up by
+   * the owner as not the owner's, and says nothing about one that is. */
+  const offered = (ctx: ToolCtx, writes: boolean): boolean => {
+    const key = ctx.sessionKey ?? "";
+    const job = isCronSessionKey(key) && !isIncognitoSessionKey(key) && !isSubagentSessionKey(key);
+    if (job ? writes || ctx.senderIsOwner === false : ctx.senderIsOwner !== true || !privateSession(key)) return false;
     // Nothing tells a group from a direct chat once groups share the main session.
-    if (ctx.messageChannel && ctx.messageChannel !== "webchat" && groupsShareMain(api.runtime.config.current?.())) return false;
+    if (!job && ctx.messageChannel && ctx.messageChannel !== "webchat" && groupsShareMain(api.runtime.config.current?.())) return false;
     const audience = ctx.memoryAudience;
     return !audience || (audience.kind === "owner-private" && (!ctx.agentId || !audience.agentId || audience.agentId === ctx.agentId));
   };
@@ -543,7 +579,10 @@ export function register(api: OpenClawPluginApi): void {
     const writes = (WRITE_TOOLS as readonly string[]).includes(tool.name);
     api.registerTool(
       (ctx) => {
-        if (!offered(ctx)) return null;
+        if (!offered(ctx, writes)) return null;
+        // OpenClaw builds a run's tools before its prompt.
+        if (tool.name === READ_TOOL && ctx.runId) remember(offeredRuns, ctx.runId);
+        if (!config.memoryTools) return null;
         return {
           name: tool.name,
           label: tool.name,
@@ -565,7 +604,9 @@ export function register(api: OpenClawPluginApi): void {
               return textResult(text, {});
             } catch (err) {
               if (err instanceof KFError && (err.retryable || err.status === 401)) breaker.failed("read", err);
-              return refuse(err instanceof KFError ? err.message : "memory failed");
+              // No answer is not a no: KF may have made the change.
+              const late = writes && err instanceof KFError && err.status === 0 ? "; the change may still have been saved" : "";
+              return refuse(`${err instanceof KFError ? err.message : "memory failed"}${late}`);
             }
           },
         };

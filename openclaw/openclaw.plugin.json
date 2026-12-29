@@ -51,6 +51,10 @@
       "label": "Your time zone",
       "help": "An IANA name such as Asia/Kolkata; used when the memory is created",
       "placeholder": "Asia/Kolkata"
+    },
+    "memoryTools": {
+      "label": "Memory tools",
+      "help": "Off: memory is still recalled and saved, but the agent gets no memory tools"
     }
   },
   "configSchema": {
@@ -79,10 +83,14 @@
       },
       "recallTimeoutMs": {
         "type": "integer",
-        "minimum": 100
+        "minimum": 500,
+        "maximum": 5000
       },
       "timeZone": {
         "type": "string"
+      },
+      "memoryTools": {
+        "type": "boolean"
       }
     }
   }
