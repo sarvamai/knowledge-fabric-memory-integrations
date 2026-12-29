@@ -3,6 +3,7 @@ name = "hermes-knowledge-fabric"
 version = "0.1.0"
 description = "Hermes Agent memory provider plugin: Knowledge Fabric"
 requires-python = ">=3.11"
+license = "MIT"
 # Standard library only: nothing to resolve against Hermes' pinned venv.
 dependencies = []
 

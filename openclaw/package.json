@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "description": "Sarvam Knowledge Fabric memory for OpenClaw: recall before each turn, each turn sent for extraction, and memory tools.",
   "license": "MIT",
+  "homepage": "https://github.com/sarvamai/knowledge-fabric-memory-integrations/tree/main/openclaw#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sarvamai/knowledge-fabric-memory-integrations.git",
+    "directory": "openclaw"
+  },
   "type": "module",
   "files": [
     "dist",
