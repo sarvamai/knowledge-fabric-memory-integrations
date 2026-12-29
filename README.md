@@ -23,10 +23,12 @@ Turns KF couldn't take are kept on disk and sent later.
 
 ## Conventions
 
-- One folder per integration, self-contained, so a harness can install the folder on its own.
+- One folder per harness. Inside it, `src/client` talks to KF and `src/plugin` is the harness glue, which
+  calls the client; `tests` sits beside `src`, and `release_jobs` is added with the first release script.
+- A client is shared between harnesses once two of them use the same language.
 - No dependencies beyond the language's standard library where the harness pins its own (Hermes).
 - Tests run without the harness or KF: each folder has stand-ins for both.
-- Tool names and descriptions are KF's, unchanged (each folder's `tools.json` is a copy of KF's MCP
+- Tool names and descriptions are KF's, unchanged (each integration's `tools.json` is a copy of KF's MCP
   tools/list; refresh them when KF changes the tools).
 
 The `Dockerfile` is the org template's; CI's security scan reads it.

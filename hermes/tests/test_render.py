@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import sys
 
-render = sys.modules["hermes_kf.render"]
-Recalled = sys.modules["hermes_kf.kf"].Recalled
+render = sys.modules["hermes_kf.plugin.render"]
+Recalled = sys.modules["hermes_kf.client"].Recalled
 
 
 def test_context_hides_ids_and_cannot_close_its_fence():

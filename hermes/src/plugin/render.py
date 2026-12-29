@@ -1,6 +1,5 @@
 """What the model sees of memory: the rules, KF's context block and the
-per-turn recall block. Wording follows Panja's (apps/worker/hadk/memory/prompt.py),
-the tested product text, minus Panja's own screens.
+per-turn recall block. The wording is the tested text of Sarvam's own assistant.
 """
 
 from __future__ import annotations
@@ -9,7 +8,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from .kf import Recalled
+from ..client import Recalled
 
 RECALLED_OPEN = "<recalled-memories>"
 RECALLED_CLOSE = "</recalled-memories>"

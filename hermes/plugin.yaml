@@ -1,6 +1,0 @@
-name: knowledge-fabric
-version: 0.1.0
-description: "Knowledge Fabric memory: remembers the user across sessions. Recalls before each turn, sends each turn to Knowledge Fabric for extraction, and adds memory tools."
-requires_hermes: ">=0.22.0"
-requires_env:
-  - KNOWLEDGE_FABRIC_API_KEY
