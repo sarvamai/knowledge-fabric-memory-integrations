@@ -19,6 +19,7 @@ const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
 const CREATE_TIMEOUT_MS = 3_000;
 const CONTEXT_TIMEOUT_MS = 3_000;
 const CONTEXT_WAIT_MS = 1_000; // how long a turn waits for the context block
+const CONTEXT_MAX_AGE_MS = 10 * 60_000; // a session can last for days: the block is fetched again after this
 const BREAKER_FAILURES = 2;
 const BREAKER_COOLDOWN_MS = 30_000;
 const RETRY_AFTER_MAX_MS = 300_000;
@@ -122,34 +123,51 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(Math.max(value, low), high);
 }
 
+type Kind = "read" | "send";
+
 /** Stops calling a KF that is down: two failures in a row, then no call for 30 s
- * and one probe. A refused key or a missing collection turns memory off until restart. */
+ * and one probe. Reads (recall, context, tools) and sends are counted apart, so
+ * sends that work do not hide a recall that does not. A refused key or a missing
+ * collection turns all of memory off until restart. */
 class Breaker {
-  private failures = 0;
-  private openUntil = 0;
+  private failures = { read: 0, send: 0 };
+  private openUntil = { read: 0, send: 0 };
+  private down = { read: false, send: false };
   latched = false;
 
-  constructor(private readonly onLatch: (status: number) => void) {}
+  constructor(private readonly warn: (message: string) => void) {}
 
-  allows(): boolean {
-    return !this.latched && Date.now() >= this.openUntil;
+  allows(kind: Kind): boolean {
+    return !this.latched && Date.now() >= this.openUntil[kind];
   }
 
-  succeeded(): void {
-    this.failures = 0;
+  succeeded(kind: Kind): void {
+    this.failures[kind] = 0;
+    this.down[kind] = false;
   }
 
-  failed(err: unknown): void {
+  failed(kind: Kind, err: unknown): void {
     const status = err instanceof KFError ? err.status : 0;
     if (status === 401 || status === 403 || status === 404) {
-      if (!this.latched) this.onLatch(status);
+      if (!this.latched) this.warn(`KF refused the key or the collection (${status}); memory is off`);
       this.latched = true;
     } else if (status === 429 && (err as KFError).retryAfter) {
-      this.openUntil = Date.now() + Math.min((err as KFError).retryAfter * 1_000, RETRY_AFTER_MAX_MS);
+      // The limit is the key's: every kind of call waits.
+      const until = Date.now() + Math.min((err as KFError).retryAfter * 1_000, RETRY_AFTER_MAX_MS);
+      this.openUntil = { read: until, send: until };
     } else if (status === 0 || status === 429 || status >= 500) {
-      if (++this.failures >= BREAKER_FAILURES) this.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
+      if (++this.failures[kind] < BREAKER_FAILURES) return;
+      this.openUntil[kind] = Date.now() + BREAKER_COOLDOWN_MS;
+      // Once per outage, not once per probe.
+      if (!this.down[kind]) this.warn(`KF is not answering ${kind} calls (${describe(err)}); they are paused and retried every 30 s`);
+      this.down[kind] = true;
     }
   }
+}
+
+function savedCollectionId(config: unknown): string {
+  const id = (config as Record<string, any> | undefined)?.plugins?.entries?.[ID]?.config?.collectionId;
+  return typeof id === "string" ? id.trim() : "";
 }
 
 export function register(api: OpenClawPluginApi): void {
@@ -168,10 +186,10 @@ export function register(api: OpenClawPluginApi): void {
     log.warn(`${ID}: ${describe(err)}; memory is off`);
     return;
   }
-  const breaker = new Breaker((status) => log.warn(`${ID}: KF refused the key or the collection (${status}); memory is off`));
+  const breaker = new Breaker((message) => log.warn(`${ID}: ${message}`));
   const stateDir = join(api.runtime.state.resolveStateDir(), ID);
   const spoolFile = join(stateDir, "unsent.jsonl");
-  const contexts = new Map<string, string>();
+  const contexts = new Map<string, { text: string; at: number }>();
   const fetching = new Map<string, Promise<void>>();
   let created = config.collectionId; // "" until a first run has made the collection
   let collection: Promise<string> | undefined;
@@ -194,20 +212,31 @@ export function register(api: OpenClawPluginApi): void {
   // is reused only by its id: an API key names an org, not a person.
   const collectionId = (): Promise<string> => {
     collection ??= (async () => {
-      if (config.collectionId) return config.collectionId;
+      // Another process (a one-shot run beside the Gateway) may have made it since this one started.
+      created ||= savedCollectionId(api.runtime.config.current?.());
+      if (created) return created;
       const name = `openclaw-${randomBytes(4).toString("hex")}`;
-      const id = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
-      await api.runtime.config.mutateConfigFile({
-        afterWrite: { mode: "none", reason: "memory collection id saved" },
-        mutate: (draft) => {
-          const plugins = ((draft as Record<string, any>).plugins ??= {});
-          const entry = ((plugins.entries ??= {})[ID] ??= {});
-          entry.config = { ...entry.config, collectionId: id };
-        },
-      });
-      log.info(`${ID}: created memory collection ${id}`);
-      created = id;
-      return id;
+      // Kept from here on, saved or not: a config that cannot be written must not mean a new collection every turn.
+      created = await kf.createCollection(name, config.userNames, CREATE_TIMEOUT_MS);
+      log.info(`${ID}: created memory collection ${created}`);
+      try {
+        await api.runtime.config.mutateConfigFile({
+          afterWrite: { mode: "none", reason: "memory collection id saved" },
+          mutate: (draft) => {
+            const theirs = savedCollectionId(draft);
+            if (theirs) {
+              created = theirs; // saved first by another process: one memory, not two
+              return;
+            }
+            const plugins = ((draft as Record<string, any>).plugins ??= {});
+            const entry = ((plugins.entries ??= {})[ID] ??= {});
+            entry.config = { ...entry.config, collectionId: created };
+          },
+        });
+      } catch (err) {
+        log.warn(`${ID}: could not save collectionId ${created} to the config (${describe(err)}); set it there yourself`);
+      }
+      return created;
     })().catch((err) => {
       collection = undefined;
       log.warn(`${ID}: no memory collection (${describe(err)}); memory is off for this turn`);
@@ -216,26 +245,32 @@ export function register(api: OpenClawPluginApi): void {
     return collection;
   };
 
-  // The session's context block, waiting at most CONTEXT_WAIT_MS for it. A slower
-  // answer is not a failure of KF's: it is kept and used from the next turn.
+  // The session's context block. A turn waits at most CONTEXT_WAIT_MS for the
+  // first one; a slower answer is not a failure of KF's and is used from the next
+  // turn, as is a block fetched again because the cached one is old.
   const contextFor = async (cid: string, sessionKey: string): Promise<string> => {
-    if (!contexts.has(sessionKey) && !fetching.has(sessionKey) && breaker.allows()) {
+    const cached = contexts.get(sessionKey);
+    const fresh = cached !== undefined && Date.now() - cached.at < CONTEXT_MAX_AGE_MS;
+    if (!fresh && !fetching.has(sessionKey) && breaker.allows("read")) {
       const fetched = kf.context(cid, CONTEXT_TIMEOUT_MS).then(
-        (context) => {
-          breaker.succeeded();
+        (text) => {
+          breaker.succeeded("read");
+          contexts.delete(sessionKey);
           if (contexts.size >= SESSIONS_MAX) contexts.delete(contexts.keys().next().value as string);
-          contexts.set(sessionKey, context);
+          contexts.set(sessionKey, { text, at: Date.now() });
         },
         (err) => {
-          breaker.failed(err);
+          breaker.failed("read", err);
           log.warn(`${ID}: context unavailable (${describe(err)})`);
         },
       );
       fetching.set(sessionKey, fetched.finally(() => fetching.delete(sessionKey)));
     }
     const pending = fetching.get(sessionKey);
-    if (pending) await Promise.race([pending, new Promise((done) => setTimeout(done, CONTEXT_WAIT_MS).unref())]);
-    return contexts.get(sessionKey) ?? "";
+    if (!cached && pending) {
+      await Promise.race([pending, new Promise((done) => setTimeout(done, CONTEXT_WAIT_MS).unref())]);
+    }
+    return contexts.get(sessionKey)?.text ?? "";
   };
 
   const spoolLines = (): string[] => {
@@ -316,14 +351,14 @@ export function register(api: OpenClawPluginApi): void {
         handled.add(line);
         continue;
       }
-      if (blocked || !breaker.allows()) {
+      if (blocked || !breaker.allows("send")) {
         blocked = true;
         continue;
       }
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
-        breaker.failed(err);
+        breaker.failed("send", err);
         if (keepable(err)) {
           blocked = true;
           continue;
@@ -338,16 +373,17 @@ export function register(api: OpenClawPluginApi): void {
 
   const deliver = (cid: string, turn: Turn): Promise<void> => {
     sending = sending.then(async () => {
-      if (!breaker.allows()) return keep(turn);
+      // No collection yet (KF was down on a first run): kept, and sent once there is one.
+      if (!cid || !breaker.allows("send")) return keep(turn);
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
-        breaker.failed(err);
+        breaker.failed("send", err);
         if (keepable(err)) await keep(turn);
         else log.warn(`${ID}: turn not stored (${describe(err)})`);
         return;
       }
-      breaker.succeeded();
+      breaker.succeeded("send");
       await flushSpool(cid);
     });
     return sending;
@@ -366,17 +402,17 @@ export function register(api: OpenClawPluginApi): void {
     const query = stripRecalled(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
     const recall = async () => {
       // Too short to search on, or KF is down: no call.
-      if (query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows()) return [];
+      if (query.replace(/\s/g, "").length < QUERY_MIN_CHARS || !breaker.allows("read")) return [];
       try {
         const found = await kf.recall(cid, query, {
           k: config.recallLimit,
           sessionId: ctx.sessionId,
           timeoutMs: config.recallTimeoutMs,
         });
-        breaker.succeeded();
+        breaker.succeeded("read");
         return found;
       } catch (err) {
-        breaker.failed(err);
+        breaker.failed("read", err);
         log.debug?.(`${ID}: recall skipped (${describe(err)})`);
         return [];
       }
@@ -401,7 +437,6 @@ export function register(api: OpenClawPluginApi): void {
     const messages = lastTurn(event.messages ?? [], sessionId, "openclaw");
     if (!messages.length) return;
     const cid = await collectionId();
-    if (!cid) return;
     try {
       ctx.assertMemoryAudienceCurrent?.();
     } catch {
@@ -429,7 +464,7 @@ export function register(api: OpenClawPluginApi): void {
           async execute(_toolCallId: string, params: Record<string, unknown>) {
             const cid = await collectionId();
             // A KF known to be down is not waited for inside the model's loop.
-            if (!cid || !breaker.allows()) {
+            if (!cid || !breaker.allows("read")) {
               return textResult(JSON.stringify({ error: "memory is not reachable right now" }), {});
             }
             ctx.assertMemoryAudienceCurrent?.();
@@ -437,10 +472,10 @@ export function register(api: OpenClawPluginApi): void {
             try {
               // The model never picks the collection.
               const text = await kf.callTool(tool.name, { ...params, collection_id: cid }, TOOL_TIMEOUT_MS);
-              breaker.succeeded();
+              breaker.succeeded("read");
               return textResult(text, {});
             } catch (err) {
-              if (err instanceof KFError && (err.retryable || err.status === 401)) breaker.failed(err);
+              if (err instanceof KFError && (err.retryable || err.status === 401)) breaker.failed("read", err);
               return textResult(JSON.stringify({ error: err instanceof KFError ? err.message : "memory failed" }), {});
             }
           },

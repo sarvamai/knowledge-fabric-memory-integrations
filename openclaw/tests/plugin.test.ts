@@ -11,6 +11,7 @@ class FakeKF {
   calls: Call[] = [];
   collections: any[] = [];
   failMessages: number[] = [];
+  failCreates: number[] = [];
   failRecalls: number[] = [];
   page = false; // answer 200 with an HTML page
   holdContext?: Promise<void>; // the context route answers only after this
@@ -34,6 +35,8 @@ class FakeKF {
       return json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } });
     }
     if (path === "/api/v1/collections") {
+      const status = this.failCreates.shift();
+      if (status) return json(status, { error: { code: "unavailable", message: "unavailable" } });
       this.collections.push(body);
       return json(201, { id: `c${this.collections.length}` });
     }
@@ -62,17 +65,23 @@ class FakeKF {
 
 type Hooks = Record<string, (event: any, ctx: any) => any>;
 
-function load(kf: FakeKF, config: Record<string, unknown> = {}) {
+// `saved` stands in for openclaw.json; `saveFails` makes it read-only.
+function load(kf: FakeKF, config: Record<string, unknown> = {}, opts: { saved?: any; saveFails?: boolean } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), "kf-openclaw-"));
   const hooks: Hooks = {};
   const tools: Record<string, (ctx: any) => any> = {};
-  const saved: any = {}; // stands in for openclaw.json
+  const saved: any = opts.saved ?? {};
   const api = {
     pluginConfig: { apiKey: "sk_test_key", baseUrl: "https://kf.test", userNames: ["Asha Rao", "Asha"], ...config },
     logger: { debug() {}, info() {}, warn() {}, error() {} },
     runtime: {
       state: { resolveStateDir: () => stateDir },
-      config: { mutateConfigFile: async ({ mutate }: any) => void mutate(saved) },
+      config: {
+        mutateConfigFile: async ({ mutate }: any) => {
+          if (opts.saveFails) throw new Error("EROFS");
+          mutate(saved);
+        },
+      },
     },
     registerMemoryCapability() {},
     on: (name: string, handler: Hooks[string]) => (hooks[name] = handler),
@@ -164,6 +173,33 @@ test("the collection is created once and its id saved to the plugin's config", a
   await hooks.agent_end(TURN, OWNER);
   expect(kf.collections).toHaveLength(1);
   expect(saved.plugins.entries["sarvam-knowledge-fabric"].config).toEqual({ collectionId: "c1" });
+});
+
+test("a config that cannot be written does not mean a new collection every turn", async () => {
+  const { hooks } = load(kf, {}, { saveFails: true });
+  for (const text of ["one", "two", "three"]) {
+    await hooks.agent_end({ success: true, messages: [{ role: "user", content: text, timestamp: 9 }] }, OWNER);
+  }
+  expect(kf.collections).toHaveLength(1);
+  expect(kf.sent()).toHaveLength(3);
+});
+
+test("a collection id another process saved first is used, not replaced", async () => {
+  // A one-shot run made the collection while this Gateway was already up.
+  const saved = { plugins: { entries: { "sarvam-knowledge-fabric": { config: { collectionId: "theirs" } } } } };
+  const { hooks } = load(kf, {}, { saved });
+  await hooks.agent_end(TURN, OWNER);
+  expect(saved.plugins.entries["sarvam-knowledge-fabric"].config.collectionId).toBe("theirs");
+  expect(kf.calls.at(-1)?.path).toBe("/api/v1/collections/theirs/messages");
+});
+
+test("a turn said while the collection could not be made is kept and sent later", async () => {
+  kf.failCreates = [503];
+  const { hooks } = load(kf);
+  await hooks.agent_end(TURN, OWNER);
+  expect(kf.sent()).toEqual([]);
+  await hooks.agent_end({ success: true, messages: [{ role: "user", content: "second", timestamp: 9 }] }, OWNER);
+  expect(kf.sent().map((b) => b.messages[0].text)).toEqual(["second", "I'm moving to Pune"]);
 });
 
 test("a configured collection id is used and none is created", async () => {
@@ -365,4 +401,31 @@ test("a 429 is waited out for as long as KF asks", async () => {
 test("a key that cannot be sent turns memory off instead of looking like KF being down", () => {
   const { hooks } = load(kf, { apiKey: "sk_test\nkey" });
   expect(hooks.before_prompt_build).toBeUndefined();
+});
+
+test("in a long session the context block is fetched again after ten minutes", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  const { hooks } = load(kf, { collectionId: "mine" });
+  kf.context = ""; // a new install: nothing known yet
+  await ask(hooks, "first question");
+  kf.context = "- The user lives in Pune.";
+  expect((await ask(hooks, "a minute later")).prependSystemContext).not.toContain("Pune");
+  now.mockReturnValue(1_000_000 + 11 * 60_000);
+  await ask(hooks, "eleven minutes later"); // served the old block, fetches the new one
+  await vi.waitFor(async () => expect((await ask(hooks, "next turn")).prependSystemContext).toContain("Pune"));
+  now.mockRestore();
+});
+
+test("sends that work do not hide a recall that is down", async () => {
+  const { hooks, stateDir } = load(kf, { collectionId: "mine" });
+  await ask(hooks, "warm up the context");
+  kf.failRecalls = Array(6).fill(503);
+  const before = recalls();
+  for (let i = 0; i < 6; i++) {
+    await ask(hooks, `question number ${i}`);
+    await hooks.agent_end({ success: true, messages: [{ role: "user", content: `turn ${i}`, timestamp: 9 }] }, OWNER);
+  }
+  expect(recalls() - before).toBe(2); // then paused, so a turn stops paying the recall deadline
+  expect(kf.sent()).toHaveLength(6); // and sends go on
+  expect(() => readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"))).toThrow();
 });

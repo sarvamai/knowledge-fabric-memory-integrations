@@ -60,8 +60,12 @@ The agent answers without memory; nothing here blocks a turn for long.
 - The first turn ever does not wait for the collection to be made; it gets the memory rules only.
 - Recall has one deadline for the whole call. A turn waits at most 1 second for the context block; one
   that arrives later is used from the next turn. A memory tool has 10 seconds.
-- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds, by recall, tools or
-  sends. A 429 is waited out for as long as its `Retry-After` says, up to 5 minutes.
+- In a long session the context block is fetched again every 10 minutes, in the background.
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds. Reads (recall, the
+  context block, tools) and sends are counted apart, so one can pause while the other goes on. A 429 is
+  waited out for as long as its `Retry-After` says, up to 5 minutes.
+- If the collection id cannot be saved to the OpenClaw config, the log says so with the id; set
+  `collectionId` yourself, or the next start makes a new collection.
 - A refused key or a missing collection turns memory off until the Gateway restarts, and turns are kept
   on disk until you fix it.
 - Redirects are never followed.
