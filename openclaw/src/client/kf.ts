@@ -13,6 +13,8 @@ export class KFError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Seconds, from a 429's Retry-After. */
+    readonly retryAfter = 0,
   ) {
     super(status ? `${status} ${code}: ${message}` : message);
   }
@@ -46,6 +48,8 @@ export class KFClient {
     if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname)))) {
       throw new KFError(400, "bad_base_url", "baseUrl must be an https URL");
     }
+    // fetch refuses such a key on every call, which would look like KF being down.
+    if (!/^[\x21-\x7e]+$/.test(apiKey)) throw new KFError(400, "bad_api_key", "the API key has characters a key cannot have");
   }
 
   async createCollection(name: string, userNames: string[], timeoutMs?: number): Promise<string> {
@@ -137,7 +141,7 @@ export class KFClient {
     }
     if (!res.ok) {
       const [code, message] = errorOf(raw);
-      throw new KFError(res.status, code, message);
+      throw new KFError(res.status, code, message, Math.max(Number(res.headers.get("Retry-After")) || 0, 0));
     }
     return raw;
   }
@@ -173,7 +177,8 @@ function path(collectionId: string): string {
 function errorOf(raw: string): [string, string] {
   try {
     const err = JSON.parse(raw)?.error ?? {};
-    return [String(err.code ?? ""), String(err.message ?? "")];
+    // The code goes to the log: a short word, whatever the server sent.
+    return [String(err.code ?? "").replace(/[^a-z0-9_]/g, "").slice(0, 40), String(err.message ?? "")];
   } catch {
     return ["", ""]; // any other body is not passed on
   }

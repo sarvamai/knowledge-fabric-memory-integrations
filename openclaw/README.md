@@ -57,9 +57,13 @@ get their own. The created id is saved to the plugin's `collectionId` in your Op
 
 The agent answers without memory; nothing here blocks a turn for long.
 
-- Recall and the context block each have one deadline for the whole call.
-- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds.
-- A refused key or a missing collection turns memory off until the Gateway restarts, and turns are kept on disk.
+- The first turn ever does not wait for the collection to be made; it gets the memory rules only.
+- Recall has one deadline for the whole call. A turn waits at most 1 second for the context block; one
+  that arrives later is used from the next turn. A memory tool has 10 seconds.
+- After two failed calls in a row, Knowledge Fabric is not called for 30 seconds, by recall, tools or
+  sends. A 429 is waited out for as long as its `Retry-After` says, up to 5 minutes.
+- A refused key or a missing collection turns memory off until the Gateway restarts, and turns are kept
+  on disk until you fix it.
 - Redirects are never followed.
 
 ## Who gets memory
@@ -78,7 +82,8 @@ If other people can message your agent, what they are told can draw on your memo
 
 For each of your turns: your message and the agent's final reply, with the session id. Not tool calls
 or tool output. Turns KF could not take are kept in `<state dir>/sarvam-knowledge-fabric/unsent.jsonl`
-(readable by you only) and sent with a later turn.
+(readable by you only) and sent with a later turn. A turn still unsent after 7 days is deleted, and the
+file is capped at 8 MiB.
 
 ## Layout
 

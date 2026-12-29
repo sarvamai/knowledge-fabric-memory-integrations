@@ -6,7 +6,7 @@
 // marks as not the owner's (`memoryAudience`, when it gives one).
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { isCronSessionKey, isIncognitoSessionKey, isSubagentSessionKey } from "openclaw/plugin-sdk/routing";
@@ -17,18 +17,23 @@ import { recalled, rules, stripRecalled, userMemory, WRITE_TOOLS } from "./rende
 export const ID = "sarvam-knowledge-fabric";
 const API_KEY_ENV = "SARVAM_KNOWLEDGE_FABRIC_API_KEY";
 const CREATE_TIMEOUT_MS = 3_000;
-const CONTEXT_TIMEOUT_MS = 1_000; // on the first turn's path, so short
+const CONTEXT_TIMEOUT_MS = 3_000;
+const CONTEXT_WAIT_MS = 1_000; // how long a turn waits for the context block
 const BREAKER_FAILURES = 2;
 const BREAKER_COOLDOWN_MS = 30_000;
+const RETRY_AFTER_MAX_MS = 300_000;
 const QUERY_MIN_CHARS = 3;
-const TOOL_TIMEOUT_MS = 30_000;
+const TOOL_TIMEOUT_MS = 10_000;
 const QUERY_MAX_CHARS = 2_000;
-const SPOOL_MAX = 1_000;
+const SPOOL_MAX_BYTES = 8 << 20;
+const SPOOL_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const LOCK_STALE_MS = 5_000;
 const SESSIONS_MAX = 200;
 
 type BundledTool = { name: string; description: string; parameters: Record<string, unknown> };
 type Audience = { kind: string; agentId?: string } | undefined;
 type Turn = { sessionId: string; messages: Message[] };
+type Kept = Turn & { keptAt?: number };
 
 // KF's memory tools: a copy of KF's MCP tools/list.
 const TOOLS = JSON.parse(readFileSync(new URL("../../tools.json", import.meta.url), "utf8")) as BundledTool[];
@@ -139,6 +144,8 @@ class Breaker {
     if (status === 401 || status === 403 || status === 404) {
       if (!this.latched) this.onLatch(status);
       this.latched = true;
+    } else if (status === 429 && (err as KFError).retryAfter) {
+      this.openUntil = Date.now() + Math.min((err as KFError).retryAfter * 1_000, RETRY_AFTER_MAX_MS);
     } else if (status === 0 || status === 429 || status >= 500) {
       if (++this.failures >= BREAKER_FAILURES) this.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
     }
@@ -165,13 +172,21 @@ export function register(api: OpenClawPluginApi): void {
   const stateDir = join(api.runtime.state.resolveStateDir(), ID);
   const spoolFile = join(stateDir, "unsent.jsonl");
   const contexts = new Map<string, string>();
+  const fetching = new Map<string, Promise<void>>();
+  let created = config.collectionId; // "" until a first run has made the collection
   let collection: Promise<string> | undefined;
   let sending: Promise<void> = Promise.resolve();
 
+  // Whole or not at all, and readable by the owner only.
   const writePrivate = (file: string, text: string) => {
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(`${file}.tmp`, text, { mode: 0o600 });
-    renameSync(`${file}.tmp`, file);
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text, { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
   };
 
   // The configured collection, else a new one whose id is saved to the plugin's
@@ -191,6 +206,7 @@ export function register(api: OpenClawPluginApi): void {
         },
       });
       log.info(`${ID}: created memory collection ${id}`);
+      created = id;
       return id;
     })().catch((err) => {
       collection = undefined;
@@ -200,21 +216,26 @@ export function register(api: OpenClawPluginApi): void {
     return collection;
   };
 
+  // The session's context block, waiting at most CONTEXT_WAIT_MS for it. A slower
+  // answer is not a failure of KF's: it is kept and used from the next turn.
   const contextFor = async (cid: string, sessionKey: string): Promise<string> => {
-    const cached = contexts.get(sessionKey);
-    if (cached !== undefined) return cached;
-    if (!breaker.allows()) return "";
-    try {
-      const context = await kf.context(cid, CONTEXT_TIMEOUT_MS);
-      breaker.succeeded();
-      if (contexts.size >= SESSIONS_MAX) contexts.delete(contexts.keys().next().value as string);
-      contexts.set(sessionKey, context);
-      return context;
-    } catch (err) {
-      breaker.failed(err);
-      log.warn(`${ID}: context unavailable (${describe(err)})`);
-      return "";
+    if (!contexts.has(sessionKey) && !fetching.has(sessionKey) && breaker.allows()) {
+      const fetched = kf.context(cid, CONTEXT_TIMEOUT_MS).then(
+        (context) => {
+          breaker.succeeded();
+          if (contexts.size >= SESSIONS_MAX) contexts.delete(contexts.keys().next().value as string);
+          contexts.set(sessionKey, context);
+        },
+        (err) => {
+          breaker.failed(err);
+          log.warn(`${ID}: context unavailable (${describe(err)})`);
+        },
+      );
+      fetching.set(sessionKey, fetched.finally(() => fetching.delete(sessionKey)));
     }
+    const pending = fetching.get(sessionKey);
+    if (pending) await Promise.race([pending, new Promise((done) => setTimeout(done, CONTEXT_WAIT_MS).unref())]);
+    return contexts.get(sessionKey) ?? "";
   };
 
   const spoolLines = (): string[] => {
@@ -225,63 +246,122 @@ export function register(api: OpenClawPluginApi): void {
     }
   };
 
-  // Never throws: a full disk must not break a turn or the send chain.
-  const keep = (lines: string[]) => {
+  // One writer of the unsent file at a time, across processes: a Gateway and a
+  // one-shot run share it. A second of waiting at most; a turn is never held up for longer.
+  const locked = async (write: () => void): Promise<void> => {
+    const lock = `${spoolFile}.lock`;
+    let held = false;
     try {
-      writePrivate(spoolFile, lines.slice(-SPOOL_MAX).map((l) => `${l}\n`).join(""));
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      for (let tries = 0; tries < 100 && !held; tries++) {
+        try {
+          closeSync(openSync(lock, "wx", 0o600));
+          held = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+          // Left by a process that died: the work under the lock takes milliseconds.
+          if (Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > LOCK_STALE_MS) {
+            rmSync(lock, { force: true });
+          }
+          await new Promise((done) => setTimeout(done, 10));
+        }
+      }
+      write();
     } catch (err) {
-      log.warn(`${ID}: could not write the unsent file (${err instanceof Error ? err.name : "error"})`);
+      // A full disk must not break a turn or the send chain.
+      log.warn(`${ID}: could not write the unsent file (${describe(err)})`);
+    } finally {
+      if (held) rmSync(lock, { force: true });
     }
   };
-  // KF is down or refused the key: the turn is kept, not dropped.
-  const keepable = (err: unknown) => !(err instanceof KFError) || err.retryable || err.status === 401;
 
-  // Resend kept turns, oldest first; stop at the first one KF cannot take now.
+  // Replace the unsent file with what `keep` returns, trimmed to the newest that fit in half the size cap.
+  const rewrite = (keep: (lines: string[]) => string[]) => {
+    const kept: string[] = [];
+    let size = 0;
+    for (const line of keep(spoolLines()).reverse()) {
+      const bytes = Buffer.byteLength(line) + 1;
+      if (bytes > SPOOL_MAX_BYTES / 2) continue; // one turn too large to keep; the others still are
+      if (size + bytes > SPOOL_MAX_BYTES / 2) break;
+      size += bytes;
+      kept.push(line);
+    }
+    writePrivate(spoolFile, kept.reverse().map((l) => `${l}\n`).join(""));
+  };
+
+  const keep = (turn: Turn) =>
+    locked(() => {
+      const kept: Kept = { ...turn, keptAt: Date.now() };
+      appendFileSync(spoolFile, `${JSON.stringify(kept)}\n`, { mode: 0o600 });
+      if (statSync(spoolFile).size > SPOOL_MAX_BYTES) rewrite((lines) => lines);
+    });
+  // KF is down, or refuses the key or the collection (which the person can fix): the turn is kept.
+  const keepable = (err: unknown) => !(err instanceof KFError) || err.retryable || [401, 403, 404].includes(err.status);
+
+  // Resend kept turns, oldest first, until KF cannot take one now. Turns kept
+  // for more than a week are dropped, sent or not.
   const flushSpool = async (cid: string) => {
-    const lines = spoolLines();
-    let done = 0;
-    for (const line of lines) {
-      if (!breaker.allows()) break;
-      let turn: Turn;
+    const handled = new Set<string>();
+    let blocked = false;
+    for (const line of spoolLines()) {
+      let turn: Kept;
       try {
-        turn = JSON.parse(line) as Turn;
+        turn = JSON.parse(line) as Kept;
         if (typeof turn.sessionId !== "string" || !Array.isArray(turn.messages)) throw new Error("shape");
       } catch {
-        done++;
+        handled.add(line);
+        continue;
+      }
+      if (turn.keptAt !== undefined && Date.now() - turn.keptAt > SPOOL_MAX_AGE_MS) {
+        handled.add(line);
+        continue;
+      }
+      if (blocked || !breaker.allows()) {
+        blocked = true;
         continue;
       }
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
       } catch (err) {
         breaker.failed(err);
-        if (keepable(err)) break;
+        if (keepable(err)) {
+          blocked = true;
+          continue;
+        }
         log.warn(`${ID}: dropped a kept turn (${describe(err)})`);
       }
-      done++;
+      handled.add(line);
     }
-    if (done) keep(spoolLines().slice(done));
+    // By content, not position: another process may have added lines meanwhile.
+    if (handled.size) await locked(() => rewrite((lines) => lines.filter((l) => !handled.has(l))));
   };
 
   const deliver = (cid: string, turn: Turn): Promise<void> => {
     sending = sending.then(async () => {
-      if (!breaker.allows()) return keep([...spoolLines(), JSON.stringify(turn)]);
+      if (!breaker.allows()) return keep(turn);
       try {
         await kf.sendMessages(cid, turn.sessionId, turn.messages);
-        breaker.succeeded();
-        await flushSpool(cid);
       } catch (err) {
         breaker.failed(err);
-        if (keepable(err)) keep([...spoolLines(), JSON.stringify(turn)]);
+        if (keepable(err)) await keep(turn);
         else log.warn(`${ID}: turn not stored (${describe(err)})`);
+        return;
       }
+      breaker.succeeded();
+      await flushSpool(cid);
     });
     return sending;
   };
 
   api.on("before_prompt_build", async (event, ctx) => {
     if (!readable(ctx)) return undefined;
-    const cid = await collectionId();
-    if (!cid) return undefined;
+    const tools = TOOLS.map((t) => t.name).filter((name) => ctx.toolNames?.includes(name));
+    const cid = created;
+    if (!cid) {
+      // A first run: the collection is made off the turn's path, and it has nothing to recall yet.
+      void collectionId();
+      return { prependSystemContext: rules(tools) };
+    }
     const sessionKey = ctx.sessionKey ?? ctx.sessionId ?? "";
     const query = stripRecalled(event.currentUserMessage ?? event.prompt ?? "").slice(0, QUERY_MAX_CHARS);
     const recall = async () => {
@@ -307,7 +387,6 @@ export function register(api: OpenClawPluginApi): void {
     } catch {
       return undefined;
     }
-    const tools = TOOLS.map((t) => t.name).filter((name) => ctx.toolNames?.includes(name));
     const block = recalled(memories, context);
     return {
       prependSystemContext: [rules(tools), userMemory(context)].filter(Boolean).join("\n\n"),
@@ -349,14 +428,20 @@ export function register(api: OpenClawPluginApi): void {
           parameters: withoutCollection(tool.parameters),
           async execute(_toolCallId: string, params: Record<string, unknown>) {
             const cid = await collectionId();
-            if (!cid) return textResult(JSON.stringify({ error: "memory is unavailable" }), {});
+            // A KF known to be down is not waited for inside the model's loop.
+            if (!cid || !breaker.allows()) {
+              return textResult(JSON.stringify({ error: "memory is not reachable right now" }), {});
+            }
             ctx.assertMemoryAudienceCurrent?.();
             if (writes) ctx.assertInvocationCurrent?.();
             try {
               // The model never picks the collection.
-              return textResult(await kf.callTool(tool.name, { ...params, collection_id: cid }, TOOL_TIMEOUT_MS), {});
+              const text = await kf.callTool(tool.name, { ...params, collection_id: cid }, TOOL_TIMEOUT_MS);
+              breaker.succeeded();
+              return textResult(text, {});
             } catch (err) {
-              return textResult(JSON.stringify({ error: err instanceof KFError ? err.message : String(err) }), {});
+              if (err instanceof KFError && (err.retryable || err.status === 401)) breaker.failed(err);
+              return textResult(JSON.stringify({ error: err instanceof KFError ? err.message : "memory failed" }), {});
             }
           },
         };
@@ -366,8 +451,11 @@ export function register(api: OpenClawPluginApi): void {
   }
 }
 
+/** An error for the log: a status and a code, never a response body or user text. */
 function describe(err: unknown): string {
-  return err instanceof KFError ? `${err.status} ${err.code}`.trim() : String(err);
+  if (!(err instanceof KFError)) return err instanceof Error ? err.name : "error";
+  // Without a status the words are this plugin's own (which network error), not KF's.
+  return err.status ? `${err.status} ${err.code}`.trim() : `${err.code}: ${err.message}`;
 }
 
 export default definePluginEntry({

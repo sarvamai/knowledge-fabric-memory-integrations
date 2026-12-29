@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -13,6 +13,7 @@ class FakeKF {
   failMessages: number[] = [];
   failRecalls: number[] = [];
   page = false; // answer 200 with an HTML page
+  holdContext?: Promise<void>; // the context route answers only after this
   redirect = ""; // answer 302 to this URL
   context = '## Asha (memories call them "the user")\n- The user is vegetarian.  [01ABC]';
   memories = [{ id: "m1", type: "preference", text: "The user prefers places near Baner.", updated_at: 1798453701194 }];
@@ -36,9 +37,13 @@ class FakeKF {
       this.collections.push(body);
       return json(201, { id: `c${this.collections.length}` });
     }
-    if (path.endsWith("/context")) return json(200, { context: this.context });
+    if (path.endsWith("/context")) {
+      await this.holdContext;
+      return json(200, { context: this.context });
+    }
     if (path.endsWith("/recall")) {
       const status = this.failRecalls.shift();
+      if (status === 429) return new Response("{}", { status, headers: { "Retry-After": "120" } });
       if (status) return json(status, { error: { code: "unavailable", message: "unavailable" } });
       return json(200, { memories: this.memories });
     }
@@ -98,11 +103,14 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 test("an owner turn gets rules, context without ids, and a recall block", async () => {
-  const { hooks } = load(kf);
-  const out = await hooks.before_prompt_build(
-    { prompt: "where should I eat tonight?", messages: [] },
-    { ...OWNER, toolNames: ["memory_find", "memory_write"] },
-  );
+  const { hooks, saved } = load(kf);
+  const ctx = { ...OWNER, toolNames: ["memory_find", "memory_write"] };
+  // The first turn ever does not wait for the collection to be made: rules only.
+  const first = await hooks.before_prompt_build({ prompt: "where should I eat tonight?", messages: [] }, ctx);
+  expect(first).toEqual({ prependSystemContext: expect.stringContaining("## Memory") });
+  expect(first.prependSystemContext).not.toContain("vegetarian");
+  await vi.waitFor(() => expect(saved.plugins).toBeDefined());
+  const out = await hooks.before_prompt_build({ prompt: "where should I eat tonight?", messages: [] }, ctx);
   expect(out.prependSystemContext).toContain("## Memory");
   expect(out.prependSystemContext).toContain("use memory_write");
   expect(out.prependSystemContext).toContain("The user is vegetarian.");
@@ -153,6 +161,7 @@ test("the collection is created once and its id saved to the plugin's config", a
   const { hooks, saved } = load(kf);
   await hooks.before_prompt_build({ prompt: "hello there", messages: [] }, OWNER);
   await hooks.before_prompt_build({ prompt: "hello again", messages: [] }, OWNER);
+  await hooks.agent_end(TURN, OWNER);
   expect(kf.collections).toHaveLength(1);
   expect(saved.plugins.entries["sarvam-knowledge-fabric"].config).toEqual({ collectionId: "c1" });
 });
@@ -195,6 +204,27 @@ test("a turn KF could not take is kept privately and sent with the next one", as
   await hooks.agent_end({ success: true, messages: [{ role: "user", content: "second", timestamp: 9 }] }, OWNER);
   expect(kf.sent().map((b) => b.messages[0].text)).toEqual(["I'm moving to Pune", "second", "I'm moving to Pune"]);
   expect(readFileSync(spool, "utf8")).toBe("");
+});
+
+test.each([403, 404])("a %i on a send keeps the turn: the key or the collection id can be fixed", async (status) => {
+  kf.failMessages = [status];
+  const { hooks, stateDir } = load(kf, { collectionId: "mine" });
+  await hooks.agent_end(TURN, OWNER);
+  expect(readFileSync(join(stateDir, "sarvam-knowledge-fabric", "unsent.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+});
+
+test("an unsent turn kept for over a week is dropped, and one huge turn does not cost the rest", async () => {
+  const { hooks, stateDir } = load(kf, { collectionId: "mine" });
+  const dir = join(stateDir, "sarvam-knowledge-fabric");
+  mkdirSync(dir, { recursive: true });
+  const line = (text: string, keptAt: number) =>
+    `${JSON.stringify({ sessionId: "s0", messages: [{ id: text.slice(0, 8), role: "user", text, occurred_at: 1 }], keptAt })}\n`;
+  const old = Date.now() - 8 * 24 * 3600 * 1000;
+  writeFileSync(join(dir, "unsent.jsonl"), line("stale", old) + line("x".repeat(5 << 20), Date.now()) + line("recent", Date.now()));
+  kf.failMessages = [200, 503]; // the new turn goes through, the first kept one does not
+  await hooks.agent_end(TURN, OWNER);
+  const left = readFileSync(join(dir, "unsent.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l).messages[0].text);
+  expect(left).toEqual(["recent"]);
 });
 
 test("a refused turn is not kept", async () => {
@@ -280,4 +310,59 @@ test("a query too short to search on is not recalled", async () => {
   const { hooks } = load(kf, { collectionId: "mine" });
   await ask(hooks, "k ");
   expect(recalls()).toBe(0);
+});
+
+test("a late context block is not a failure, and the next turn has it", async () => {
+  vi.useFakeTimers();
+  try {
+    let release = () => {};
+    kf.holdContext = new Promise((done) => (release = done));
+    const { hooks } = load(kf, { collectionId: "mine" });
+    const first = ask(hooks, "where should I eat tonight?");
+    await vi.advanceTimersByTimeAsync(1_000);
+    const out = await first;
+    expect(out.prependSystemContext).not.toContain("vegetarian");
+    expect(out.prependContext).toContain("Baner"); // recall did not wait for it
+    kf.failRecalls = [503];
+    const second = ask(hooks, "second question"); // one failed recall on top: the breaker stays closed
+    await vi.advanceTimersByTimeAsync(1_000);
+    await second;
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    const before = recalls();
+    expect((await ask(hooks, "third question")).prependSystemContext).toContain("vegetarian");
+    expect(recalls()).toBe(before + 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a tool call does not wait for a KF that is down", async () => {
+  const { hooks, tools } = load(kf, { collectionId: "mine" });
+  await ask(hooks, "warm up the context");
+  kf.failRecalls = [503, 503];
+  await ask(hooks, "first question");
+  await ask(hooks, "second question");
+  const out = await tools.memory_find(OWNER).execute("call-1", { query: "food" });
+  expect(JSON.parse(out.content[0].text).error).toBeDefined();
+  expect(kf.calls.some((c) => c.path === "/mcp/memory")).toBe(false);
+});
+
+test("a 429 is waited out for as long as KF asks", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  const { hooks } = load(kf, { collectionId: "mine" });
+  kf.failRecalls = [429]; // Retry-After: 120
+  await ask(hooks, "first question");
+  const before = recalls();
+  now.mockReturnValue(1_000_000 + 60_000);
+  await ask(hooks, "second question");
+  expect(recalls()).toBe(before);
+  now.mockReturnValue(1_000_000 + 121_000);
+  expect((await ask(hooks, "third question")).prependContext).toContain("Baner");
+  now.mockRestore();
+});
+
+test("a key that cannot be sent turns memory off instead of looking like KF being down", () => {
+  const { hooks } = load(kf, { apiKey: "sk_test\nkey" });
+  expect(hooks.before_prompt_build).toBeUndefined();
 });
