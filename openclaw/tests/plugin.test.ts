@@ -326,6 +326,29 @@ test("a backlog of kept turns is resent twenty a turn, and the file follows", as
   expect(kf.sent()).toHaveLength(21);
 });
 
+test("recovery preserves unsent turns below the spool cap", async () => {
+  const { turn, stateDir } = load(kf, { collectionId: "mine" });
+  mkdirSync(join(stateDir, "sarvam-knowledge-fabric"), { recursive: true });
+  const texts = Array.from({ length: 50 }, (_, i) => `${i}:` + "x".repeat(160_000));
+  const line = (text: string, i: number) =>
+    `${JSON.stringify({ sessionId: "s0", messages: [{ id: `m${i}`, role: "user", text, occurred_at: 1 }], keptAt: Date.now() })}\n`;
+  writeFileSync(spoolOf(stateDir), texts.map(line).join(""));
+  expect(statSync(spoolOf(stateDir)).size).toBeGreaterThan(4 << 20);
+  expect(statSync(spoolOf(stateDir)).size).toBeLessThan(8 << 20);
+
+  await turn();
+  await vi.waitFor(() => expect(kept(stateDir).length).toBe(30));
+  expect(kept(stateDir).map((text) => text.split(":")[0])).toEqual(texts.slice(20).map((text) => text.split(":")[0]));
+  expect(kf.sent()).toHaveLength(21);
+
+  await turn(...said("second", "r2"));
+  await vi.waitFor(() => expect(kept(stateDir).length).toBe(10));
+  await turn(...said("third", "r3"));
+  await vi.waitFor(() => expect(kept(stateDir)).toEqual([]));
+  expect(kf.sent().filter((batch) => batch.session_id === "s0").map((batch) => batch.messages[0].text.split(":")[0]))
+    .toEqual(texts.map((text) => text.split(":")[0]));
+});
+
 test("a Gateway that stops keeps the turns it had not sent yet", async () => {
   let release = () => {};
   kf.holdMessages = new Promise((done) => (release = done));

@@ -587,7 +587,7 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
                 with os.fdopen(fd, "a") as f:
                     f.write(text)
                 if path.stat().st_size > _SPOOL_MAX_BYTES:
-                    self._rewrite_spool(path, lambda lines: lines)
+                    self._rewrite_spool(path, lambda lines: lines, compact=True)
         except OSError as e:
             logger.warning("%s: could not keep an unsent turn (%s)", NAME, type(e).__name__)
 
@@ -597,17 +597,18 @@ class KnowledgeFabricMemoryProvider(MemoryProvider):
         except OSError:
             return []
 
-    def _rewrite_spool(self, path: Path, keep: Callable[[list[str]], list[str]]) -> None:
-        """Replace the file with ``keep(lines)``, trimmed to the newest that fit in
-        half the size cap. The caller holds the file's lock."""
+    def _rewrite_spool(self, path: Path, keep: Callable[[list[str]], list[str]], *, compact: bool = False) -> None:
+        """Replace the file with ``keep(lines)``, compacting to half the size cap
+        only after an append exceeds the cap. The caller holds the file's lock."""
         lines = keep(self._spool_lines())
         kept: list[str] = []
         size = 0
+        limit = _SPOOL_MAX_BYTES // 2 if compact else _SPOOL_MAX_BYTES
         for line in reversed(lines):
             n = len(line.encode(errors="replace")) + 1
             if n > _SPOOL_MAX_BYTES // 2:
                 continue  # one turn too large to keep; the others still are
-            if size + n > _SPOOL_MAX_BYTES // 2:
+            if size + n > limit:
                 break
             size += n
             kept.append(line)

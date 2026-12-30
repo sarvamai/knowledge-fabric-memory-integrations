@@ -207,6 +207,25 @@ def test_two_sessions_of_a_profile_share_the_unsent_file_without_losing_turns(ho
     assert a._spool_lines() == []
 
 
+def test_recovery_preserves_unsent_turns_below_the_spool_cap(home, kf):
+    p = provider(home)
+    texts = [f"{i:02d}:" + "x" * 160_000 for i in range(50)]
+    p._spool([turn(p, text) for text in texts])
+    assert kfp._SPOOL_MAX_BYTES // 2 < p._spool_path().stat().st_size < kfp._SPOOL_MAX_BYTES
+    assert len(p._spool_lines()) == 50
+
+    p._flush_spool()
+    assert len(kf.sent) == 20
+    remaining = [json.loads(line)["messages"][0]["text"] for line in p._spool_lines()]
+    assert len(remaining) == 30
+    assert remaining == texts[20:]
+
+    p._flush_spool()
+    p._flush_spool()
+    assert [b["messages"][0]["text"] for b in kf.sent] == texts
+    assert p._spool_lines() == []
+
+
 def test_a_page_answered_with_200_keeps_the_turn_and_sending_goes_on(home, kf):
     p = provider(home)
     kf.html = True

@@ -396,14 +396,15 @@ export function register(api: OpenClawPluginApi): void {
     }
   };
 
-  // Replace the unsent file with what `keep` returns, trimmed to the newest that fit in half the size cap.
-  const rewrite = (keep: (lines: string[]) => string[]) => {
+  // Replace the unsent file with what `keep` returns. Only compact to half the size cap after overflow.
+  const rewrite = (keep: (lines: string[]) => string[], compact = false) => {
     const kept: string[] = [];
     let size = 0;
+    const limit = compact ? SPOOL_MAX_BYTES / 2 : SPOOL_MAX_BYTES;
     for (const line of keep(spoolLines()).reverse()) {
       const bytes = Buffer.byteLength(line) + 1;
       if (bytes > SPOOL_MAX_BYTES / 2) continue; // one turn too large to keep; the others still are
-      if (size + bytes > SPOOL_MAX_BYTES / 2) break;
+      if (size + bytes > limit) break;
       size += bytes;
       kept.push(line);
     }
@@ -414,7 +415,7 @@ export function register(api: OpenClawPluginApi): void {
     locked(() => {
       const lines = turns.map((turn) => `${JSON.stringify({ ...turn, keptAt: Date.now() } satisfies Kept)}\n`);
       appendFileSync(spoolFile(), lines.join(""), { mode: 0o600 });
-      if (statSync(spoolFile()).size > SPOOL_MAX_BYTES) rewrite((all) => all);
+      if (statSync(spoolFile()).size > SPOOL_MAX_BYTES) rewrite((all) => all, true);
     });
   // KF is down, or refuses the key or the collection (which the person can fix): the turn is kept.
   const keepable = (err: unknown) => !(err instanceof KFError) || err.retryable || [401, 403, 404].includes(err.status);
