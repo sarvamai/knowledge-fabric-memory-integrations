@@ -13,14 +13,19 @@ person's memory, kept in one KF memory collection of its own.
 
 ## Install
 
-Until it is on ClawHub, build and install the packed plugin:
+From ClawHub:
+
+```bash
+openclaw plugins install @sarvam/sarvam-knowledge-fabric --accept-capabilities
+```
+
+From source, build and install the packed plugin (linking the checkout with `--link` loads but fails
+at run time):
 
 ```bash
 cd openclaw && npm ci --ignore-scripts && npm run build && npm pack
 openclaw plugins install ./sarvam-sarvam-knowledge-fabric-0.1.0.tgz --force --accept-capabilities
 ```
-
-(Linking the checkout with `--link` loads but fails at run time: install the tarball.)
 
 The plugin reads and adds to the conversation, so it declares `conversationAccess: ["read"]`;
 `--accept-capabilities` approves that. Then set your key and, if you like, your names:

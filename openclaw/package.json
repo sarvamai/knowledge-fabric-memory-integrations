@@ -11,6 +11,7 @@
   },
   "type": "module",
   "files": [
+    "assets",
     "dist",
     "openclaw.plugin.json",
     "tools.json",
