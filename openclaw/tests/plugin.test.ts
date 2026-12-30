@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { lastTurn, register } from "../src/plugin/index.js";
+import * as render from "../src/plugin/render.js";
 
 type Call = { method: string; path: string; body: any };
 
@@ -530,6 +531,28 @@ test("sends that work do not hide a recall that is down", async () => {
   expect(recalls() - before).toBe(2); // then paused, so a turn stops paying the recall deadline
   expect(kf.sent()).toHaveLength(6); // and sends go on
   expect(() => readFileSync(spoolOf(stateDir))).toThrow();
+});
+
+test("an empty recall result does not scan prior memory blocks, but a later hit still deduplicates", async () => {
+  const { ask } = load(kf, { collectionId: "mine" });
+  const first = await ask("where should I eat tonight?");
+  const transcript = [{ role: "user", content: "where should I eat tonight?", __openclaw: { modelPromptProjection: { text: first.prependContext } } }];
+  const shown = vi.spyOn(render, "shownBefore");
+  try {
+    const previous = kf.memories;
+    kf.memories = [];
+    expect(await ask("what about tomorrow?", OWNER, transcript)).toBeUndefined();
+    expect(await ask("ok", OWNER, transcript)).toBeUndefined();
+    expect(shown).not.toHaveBeenCalled();
+
+    kf.memories = [...previous, { id: "m2", type: "fact", text: "The user has a dog called Mango.", updated_at: 0 }];
+    const next = await ask("where can I walk the dog?", OWNER, transcript);
+    expect(next.prependContext).toContain("Mango");
+    expect(next.prependContext).not.toContain("Baner");
+    expect(shown).toHaveBeenCalledTimes(1);
+  } finally {
+    shown.mockRestore();
+  }
 });
 
 test("what an earlier turn already put in the conversation is not put in again until a compaction drops it", async () => {

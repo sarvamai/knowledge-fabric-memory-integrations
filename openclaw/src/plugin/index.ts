@@ -534,7 +534,9 @@ export function register(api: OpenClawPluginApi): void {
         return undefined;
       }
       // A memory the conversation already shows is not shown again: it would be paid for on every later request.
-      const text = [hasRules ? "" : ruleText, userMemory(block), recalled(memories, `${block}\n${shownBefore(sent)}`)]
+      // An empty recall has nothing to deduplicate against the transcript.
+      const recallBlock = memories.length ? recalled(memories, `${block}\n${shownBefore(sent)}`) : "";
+      const text = [hasRules ? "" : ruleText, userMemory(block), recallBlock]
         .filter(Boolean)
         .join("\n\n");
       return text ? { prependContext: text } : undefined;
