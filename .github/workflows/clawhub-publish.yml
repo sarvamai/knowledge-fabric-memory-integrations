@@ -1,0 +1,51 @@
+name: ClawHub publish
+
+# Publishes openclaw/ to ClawHub as @sarvam/sarvam-knowledge-fabric through trusted publishing (no token).
+# Bump the version in openclaw/package.json, then run this from Actions with dry_run off.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview only; nothing is published.
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+    paths: ['openclaw/**', '.github/workflows/clawhub-publish.yml']
+
+permissions: {}
+
+jobs:
+  pack:
+    # ClawHub's workflow needs an OIDC token, which pull requests from forks don't get.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: build and pack
+        working-directory: openclaw
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build && npm pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: clawpack
+          path: openclaw/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    uses: openclaw/clawhub/.github/workflows/package-publish.yml@20350dc6c4bcc24ca1b7e9795dfcc5c429ef6efb
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    with:
+      package_artifact_name: clawpack
+      owner: sarvam
+      family: code-plugin
+      source_path: openclaw
+      dry_run: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
