@@ -2,6 +2,9 @@
   "id": "sarvam-knowledge-fabric",
   "name": "Sarvam Knowledge Fabric Memory",
   "description": "Sarvam Knowledge Fabric memory: recall before each turn, each turn sent for extraction, and memory tools.",
+  "homepage": "https://github.com/sarvamai/knowledge-fabric-memory-integrations/tree/main/openclaw#readme",
+  "privacyPolicyUrl": "https://www.sarvam.ai/privacy-policy",
+  "termsOfServiceUrl": "https://www.sarvam.ai/terms-of-service",
   "categories": [
     "memory"
   ],
